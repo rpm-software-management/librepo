@@ -143,6 +143,27 @@ lr_xml_parser_strtoll(LrParserData *pd,
     return val;
 }
 
+static void XMLCALL
+lr_xml_parser_dtd_handler(void *ctx,
+                          const xmlChar *name,
+                          const xmlChar *ExternalID,
+                          const xmlChar *SystemID)
+{
+    LrParserData *pd = ctx;
+
+    (void) name;
+    (void) ExternalID;
+    (void) SystemID;
+
+    if (pd->err)
+        return;
+
+    g_set_error(&pd->err, LR_XML_PARSER_ERROR, LRE_XMLPARSER,
+                "DTD is not allowed");
+    if (pd->ctxt)
+        xmlStopParser(pd->ctxt);
+}
+
 gboolean
 lr_xml_parser_generic(XmlParser *parser,
                       LrParserData *pd,
@@ -153,10 +174,14 @@ lr_xml_parser_generic(XmlParser *parser,
 
     gboolean ret = TRUE;
     xmlParserCtxtPtr ctxt;
+    int parse_ret;
 
     assert(pd);
     assert(fd >= 0);
     assert(!err || *err == NULL);
+
+    parser->internalSubset = lr_xml_parser_dtd_handler;
+    parser->externalSubset = lr_xml_parser_dtd_handler;
 
     ctxt = xmlCreatePushParserCtxt(parser, pd, NULL, 0, NULL);
     if (!ctxt) {
@@ -164,6 +189,7 @@ lr_xml_parser_generic(XmlParser *parser,
                     "Cannot create an XML parser context");
         return FALSE;
     }
+    pd->ctxt = ctxt;
 #if LIBXML_VERSION < 21400
     ctxt->linenumbers = 1;
 #endif
@@ -182,7 +208,15 @@ lr_xml_parser_generic(XmlParser *parser,
             break;
         }
 
-        if (xmlParseChunk(ctxt, buf, len, len == 0)) {
+        parse_ret = xmlParseChunk(ctxt, buf, len, len == 0);
+
+        if (pd->err) {
+            ret = FALSE;
+            g_propagate_error(err, pd->err);
+            break;
+        }
+
+        if (parse_ret) {
             const xmlError *error = xmlCtxtGetLastError(ctxt);
             ret = FALSE;
 
@@ -194,12 +228,6 @@ lr_xml_parser_generic(XmlParser *parser,
                         "Parse error at line: %d (%s)",
                         xmlSAX2GetLineNumber(ctxt),
                         error->message);
-            break;
-        }
-
-        if (pd->err) {
-            ret = FALSE;
-            g_propagate_error(err, pd->err);
             break;
         }
 

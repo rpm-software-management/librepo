@@ -63,6 +63,7 @@ typedef struct {
     int     acontent;   /*!< Available bytes in the content */
 
     XmlParser      *parser;    /*!< The parser */
+    void           *ctxt;      /*!< Parser context, used to stop parsing on a DTD */
     LrStatesSwitch **swtab;    /*!< Pointers to statesswitches table */
     unsigned int    *sbtab;     /*!< stab[to_state] = from_state */
 
