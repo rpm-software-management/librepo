@@ -259,6 +259,10 @@ typedef struct {
     GSList *targets; /*!<
         List of all targets (list of pointers to LrTarget stuctures) */
 
+    gboolean all_targets_use_mirrors; /*!<
+        TRUE when no target in the batch bypasses mirrors (no complete
+        URL in path, no baseurl, non-empty mirrorlist). */
+
     GSList *running_transfers; /*!<
         List of running transfers (list of pointer to LrTarget structures) */
 
@@ -406,6 +410,21 @@ all_mirrors_at_connection_limit(LrDownload *dd, GSList *lrmirrors)
         // select_suitable_mirror() does before the same test.
         init_once_allowed_parallel_connections(mirror, dd->max_connection_per_host);
         if (!is_parallel_connections_limited_and_reached(mirror))
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
+/** Check if the mirrorlist of every handle used in this download has
+ * reached its limit of parallel connections.
+ */
+static gboolean
+all_handle_mirrorlists_at_connection_limit(LrDownload *dd)
+{
+    for (GSList *elem = dd->handle_mirrors; elem; elem = g_slist_next(elem)) {
+        LrHandleMirrors *handle_mirrors = elem->data;
+        if (!all_mirrors_at_connection_limit(dd, handle_mirrors->lrmirrors))
             return FALSE;
     }
 
@@ -1940,6 +1959,12 @@ prepare_next_transfers(LrDownload *dd, GError **err)
     assert(!err || *err == NULL);
 
     while (free_slots > 0) {
+        // If every target goes through mirrors and no mirrorlist can
+        // take another connection, no waiting target can be started.
+        if (dd->all_targets_use_mirrors
+            && all_handle_mirrorlists_at_connection_limit(dd))
+            break;
+
         gboolean candidatefound;
         if (!prepare_next_transfer(dd, &candidatefound, err))
             return FALSE;
@@ -2905,6 +2930,7 @@ lr_download_internal(GSList *targets,
     // Prepare list of LrTargets and LrHandleMirrors
     dd.handle_mirrors = NULL;
     dd.targets = NULL;
+    dd.all_targets_use_mirrors = TRUE;
     for (GSList *elem = targets; elem; elem = g_slist_next(elem)) {
         LrDownloadTarget *dtarget = elem->data;
 
@@ -2933,6 +2959,9 @@ lr_download_internal(GSList *targets,
         // if doesn't exists yet and set the list reference
         // to the target.
         dd.handle_mirrors = lr_prepare_lrmirrors(dd.handle_mirrors, target);
+        if (strstr(dtarget->path, "://") || dtarget->baseurl
+            || !target->lrmirrors)
+            dd.all_targets_use_mirrors = FALSE;
     }
     dd.targets = g_slist_reverse(dd.targets);
 
