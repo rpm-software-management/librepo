@@ -2928,12 +2928,13 @@ lr_download_internal(GSList *targets,
         target->target->rcode   = LRE_UNFINISHED;
         target->target->err     = "Not finished";
         target->handle          = dtarget->handle;
-        dd.targets = g_slist_append(dd.targets, target);
+        dd.targets = g_slist_prepend(dd.targets, target);
         // Add list of handle internal mirrors to dd.handle_mirrors
         // if doesn't exists yet and set the list reference
         // to the target.
         dd.handle_mirrors = lr_prepare_lrmirrors(dd.handle_mirrors, target);
     }
+    dd.targets = g_slist_reverse(dd.targets);
 
     dd.running_transfers = NULL;
 
