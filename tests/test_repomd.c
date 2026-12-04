@@ -1,3 +1,4 @@
+#include <string.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -54,12 +55,42 @@ START_TEST(test_repomd_parsing)
 }
 END_TEST
 
+START_TEST(test_repomd_dtd_rejected)
+{
+    int fd;
+    gboolean ret;
+    LrYumRepoMd *repomd;
+    GError *tmp_err = NULL;
+    char path[] = "/tmp/librepo-repomd-dtd-XXXXXX";
+    const char *xml = "<?xml version=\"1.0\"?>\n"
+                      "<!DOCTYPE repomd [<!ELEMENT repomd ANY>]>\n"
+                      "<repomd></repomd>\n";
+
+    fd = g_mkstemp(path);
+    ck_assert_int_ge(fd, 0);
+    ck_assert_int_eq(write(fd, xml, strlen(xml)), strlen(xml));
+    lseek(fd, 0, SEEK_SET);
+
+    repomd = lr_yum_repomd_init();
+    ret = lr_yum_repomd_parse_file(repomd, fd, NULL, NULL, &tmp_err);
+    close(fd);
+    unlink(path);
+
+    ck_assert(!ret);
+    ck_assert_ptr_nonnull(tmp_err);
+
+    g_clear_error(&tmp_err);
+    lr_yum_repomd_free(repomd);
+}
+END_TEST
+
 Suite *
 repomd_suite(void)
 {
     Suite *s = suite_create("repomd");
     TCase *tc = tcase_create("Main");
     tcase_add_test(tc, test_repomd_parsing);
+    tcase_add_test(tc, test_repomd_dtd_rejected);
     suite_add_tcase(s, tc);
     return s;
 }
