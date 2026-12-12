@@ -230,6 +230,7 @@ search_key_id(const guint8 * keyid, gchar * buf, size_t len, pgpDigParams * dig_
     for (int idx = 0; idx < subkeys_count; ++idx) {
         pgpDigParamsFree(subkeys[idx]);
     }
+    free(subkeys);
     pgpDigParamsFree(main_dig_params);
 
     return ret;
@@ -504,6 +505,7 @@ lr_gpg_list_keys(gboolean export_keys, const char *home_dir, GError **err)
         for (int idx = 0; idx < subkeys_count; ++idx) {
             pgpDigParamsFree(subkeys[idx]);
         }
+        free(subkeys);
         pgpDigParamsFree(main_dig_params);
     }
     // All keys in the list except the last one are followed by another key
@@ -560,11 +562,9 @@ check_signature(const gchar * sig_buf, ssize_t sig_buf_len, const gchar * data, 
         return FALSE;
     }
     const guint8 * const signing_keyid = pgpDigParamsSignID(signature_dig_params);
-    gchar * signing_key_pkts;
-    size_t signing_key_pkts_len;
     pgpDigParams signing_key_dig_params = NULL;
     gboolean ret = FALSE;
-    if (keyring_search_key_id(signing_keyid, &signing_key_dig_params, &signing_key_pkts, &signing_key_pkts_len, home_dir, err))
+    if (keyring_search_key_id(signing_keyid, &signing_key_dig_params, NULL, NULL, home_dir, err))
     {
         g_debug("%s: Signing key found", __func__);
 
