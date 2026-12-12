@@ -585,6 +585,14 @@ check_signature(const gchar * sig_buf, ssize_t sig_buf_len, const gchar * data, 
         const unsigned int hash_algo = pgpDigParamsAlgo(signature_dig_params, PGPVAL_HASHALGO);
         DIGEST_CTX hashctx = rpmDigestInit(hash_algo, RPMDIGEST_NONE);
         char *message = NULL;
+#ifdef HAVE_PGPDIGPARAMSSALT
+        /* An OpenPGP v6 signature hashes its salt before the data (RFC 9580,
+         * section 5.2.4). A v3 or v4 signature has no salt. */
+        const uint8_t *salt = NULL;
+        size_t salt_len = 0;
+        if (pgpDigParamsSalt(signature_dig_params, &salt, &salt_len) == 0 && salt != NULL)
+            rpmDigestUpdate(hashctx, salt, salt_len);
+#endif
         rpmDigestUpdate(hashctx, data, data_len);
         rpmRC ret_verify =
 #ifdef HAVE_PGPVERIFYSIGNATURE2

@@ -1,0 +1,1 @@
+Changed test data for OpenPGP v6 signatures.
