@@ -406,6 +406,74 @@ START_TEST(test_gpgme_expired_signature)
 END_TEST
 
 
+static void
+check_v6_signature(const char *cipher_suite)
+{
+    gboolean ret;
+    char *key_path, *data_path, *bad_data_path, *signature_path;
+    char *key_file, *signature_file;
+    char *tmp_home_path;
+    GError *tmp_err = NULL;
+    int signature_fd, data_fd;
+
+    tmp_home_path = lr_gettmpdir();
+    key_file = g_strdup_printf("v6_test/%s.pub.asc", cipher_suite);
+    signature_file = g_strdup_printf("v6_test/test_data.txt.%s.asc", cipher_suite);
+    key_path = lr_pathconcat(test_globals.testdata_dir, key_file, NULL);
+    data_path = lr_pathconcat(test_globals.testdata_dir, "v6_test/test_data.txt", NULL);
+    bad_data_path = lr_pathconcat(test_globals.testdata_dir, "v6_test/test_data_bad.txt", NULL);
+    signature_path = lr_pathconcat(test_globals.testdata_dir, signature_file, NULL);
+
+    ret = lr_gpg_import_key(key_path, tmp_home_path, &tmp_err);
+    ck_assert_msg(ret, "Importing the %s v6 key failed with \"%s\"", cipher_suite,
+            (tmp_err && tmp_err->message) ? tmp_err->message : "");
+    ck_assert_ptr_null(tmp_err);
+
+    ret = lr_gpg_check_signature(signature_path, data_path, tmp_home_path, &tmp_err);
+    ck_assert_msg(ret, "Checking the %s v6 signature failed with \"%s\"", cipher_suite,
+            (tmp_err && tmp_err->message) ? tmp_err->message : "");
+    ck_assert_ptr_null(tmp_err);
+
+    signature_fd = open(signature_path, O_RDONLY);
+    ck_assert_int_ge(signature_fd, 0);
+    data_fd = open(data_path, O_RDONLY);
+    ck_assert_int_ge(data_fd, 0);
+    ret = lr_gpg_check_signature_fd(signature_fd, data_fd, tmp_home_path, &tmp_err);
+    ck_assert_msg(ret, "Checking the %s v6 signature from fd failed with \"%s\"", cipher_suite,
+            (tmp_err && tmp_err->message) ? tmp_err->message : "");
+    ck_assert_ptr_null(tmp_err);
+    close(signature_fd);
+    close(data_fd);
+
+    ret = lr_gpg_check_signature(signature_path, bad_data_path, tmp_home_path, &tmp_err);
+    ck_assert_msg(!ret, "The %s v6 signature passed for changed data", cipher_suite);
+    ck_assert_ptr_nonnull(tmp_err);
+    g_clear_error(&tmp_err);
+
+    lr_remove_dir(tmp_home_path);
+    lr_free(key_path);
+    lr_free(data_path);
+    lr_free(bad_data_path);
+    lr_free(signature_path);
+    g_free(key_file);
+    g_free(signature_file);
+    g_free(tmp_home_path);
+}
+
+START_TEST(test_gpg_check_v6_signature)
+{
+    // An OpenPGP v6 signature (RFC 9580) hashes a salt before the data.
+    // The rpm backend needs pgpDigParamsSalt() from rpm 6.0 to check it.
+#if defined(USE_GPGME) || !defined(HAVE_PGPDIGPARAMSSALT)
+    return;
+#endif
+
+    check_v6_signature("cv25519");
+    check_v6_signature("mldsa65-ed25519");
+}
+END_TEST
+
+
 Suite *
 gpg_suite(void)
 {
@@ -417,6 +485,7 @@ gpg_suite(void)
     tcase_add_test(tc, test_gpg_check_import_padded);
     tcase_add_test(tc, test_gpg_missing_key_error_message);
     tcase_add_test(tc, test_gpgme_expired_signature);
+    tcase_add_test(tc, test_gpg_check_v6_signature);
     suite_add_tcase(s, tc);
     return s;
 }
