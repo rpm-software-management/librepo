@@ -303,10 +303,10 @@ import_raw_key_from_memory(const guint8 *key, size_t key_len, const char *home_d
         }
         const guint8 * keyid = pgpDigParamsSignID(main_dig_params);
         const gboolean found = keyring_search_key_id(keyid, NULL, NULL, NULL, home_dir, err);
+        g_autofree gchar * keyid_hex = bin_to_hex(keyid, sizeof(pgpKeyID_t));
         if (found) {
-            g_info("%s: Key with id \"%s\" already found in keyring", __func__, keyid);
+            g_info("%s: Key with id \"%s\" already found in keyring", __func__, keyid_hex);
         } else {
-            g_autofree gchar * keyid_hex = bin_to_hex(keyid, sizeof(pgpKeyID_t));
             g_autofree gchar * path = g_strconcat(home_dir, "/", keyid_hex, ".pub", NULL);
             if (write_memory_to_file(path, key, key_len, err) <= 0) {
                 pgpDigParamsFree(main_dig_params);
