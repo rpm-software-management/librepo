@@ -230,6 +230,7 @@ search_key_id(const guint8 * keyid, gchar * buf, size_t len, pgpDigParams * dig_
     for (int idx = 0; idx < subkeys_count; ++idx) {
         pgpDigParamsFree(subkeys[idx]);
     }
+    free(subkeys);
     pgpDigParamsFree(main_dig_params);
 
     return ret;
@@ -302,10 +303,10 @@ import_raw_key_from_memory(const guint8 *key, size_t key_len, const char *home_d
         }
         const guint8 * keyid = pgpDigParamsSignID(main_dig_params);
         const gboolean found = keyring_search_key_id(keyid, NULL, NULL, NULL, home_dir, err);
+        g_autofree gchar * keyid_hex = bin_to_hex(keyid, sizeof(pgpKeyID_t));
         if (found) {
-            g_info("%s: Key with id \"%s\" already found in keyring", __func__, keyid);
+            g_info("%s: Key with id \"%s\" already found in keyring", __func__, keyid_hex);
         } else {
-            g_autofree gchar * keyid_hex = bin_to_hex(keyid, sizeof(pgpKeyID_t));
             g_autofree gchar * path = g_strconcat(home_dir, "/", keyid_hex, ".pub", NULL);
             if (write_memory_to_file(path, key, key_len, err) <= 0) {
                 pgpDigParamsFree(main_dig_params);
@@ -504,6 +505,7 @@ lr_gpg_list_keys(gboolean export_keys, const char *home_dir, GError **err)
         for (int idx = 0; idx < subkeys_count; ++idx) {
             pgpDigParamsFree(subkeys[idx]);
         }
+        free(subkeys);
         pgpDigParamsFree(main_dig_params);
     }
     // All keys in the list except the last one are followed by another key
@@ -560,11 +562,9 @@ check_signature(const gchar * sig_buf, ssize_t sig_buf_len, const gchar * data, 
         return FALSE;
     }
     const guint8 * const signing_keyid = pgpDigParamsSignID(signature_dig_params);
-    gchar * signing_key_pkts;
-    size_t signing_key_pkts_len;
     pgpDigParams signing_key_dig_params = NULL;
     gboolean ret = FALSE;
-    if (keyring_search_key_id(signing_keyid, &signing_key_dig_params, &signing_key_pkts, &signing_key_pkts_len, home_dir, err))
+    if (keyring_search_key_id(signing_keyid, &signing_key_dig_params, NULL, NULL, home_dir, err))
     {
         g_debug("%s: Signing key found", __func__);
 
