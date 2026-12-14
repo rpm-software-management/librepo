@@ -103,6 +103,17 @@ IF (NOT CURL_FOUND)
     MESSAGE(FATAL_ERROR "No CURL library installed")
 ENDIF (NOT CURL_FOUND)
 
+# The shared connection cache is safe to use only with curl >= 8.3.0;
+# older versions stall transfers using it. Share just the DNS cache then.
+
+IF (NOT CURL_VERSION)
+    SET (CURL_VERSION "${CURL_VERSION_STRING}")
+ENDIF ()
+
+IF (NOT CURL_VERSION VERSION_LESS "8.3.0")
+    ADD_DEFINITIONS(-DLR_CURL_SHARED_CONNECT)
+ENDIF ()
+
 IF (WITH_SANITIZERS)
     MESSAGE(WARNING "Building with sanitizers enabled!")
     ADD_COMPILE_OPTIONS(-fsanitize=address -fsanitize=undefined -fsanitize=leak)

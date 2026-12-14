@@ -37,6 +37,16 @@ struct _LrHandle {
     CURL *curl_handle; /*!<
         CURL handle */
 
+    CURLSH *curl_share; /*!<
+        Shared DNS cache for curl handles spawned from this LrHandle,
+        and connection pool with curl >= 8.3.0 (LR_CURL_SHARED_CONNECT),
+        enabling connection reuse across sequential lr_download() calls. */
+
+    GMutex *share_mutexes; /*!<
+        One lock per data type for curl_share (curl can hold several at
+        once). Heap-allocated so that they can outlive the handle when
+        the share cannot be destroyed yet. */
+
     int update; /*!<
         Just update existing repo */
 
