@@ -125,6 +125,9 @@ typedef struct {
         See LRO_ALLOWEDMIRRORFAILURES */
     long adaptivemirrorsorting; /*!<
         See LRO_ADAPTIVEMIRRORSORTING */
+    int running_transfers; /*!<
+        How many transfers of targets that use the handle are currently
+        in progress. */
 } LrHandleDownloads;
 
 typedef struct {
@@ -258,7 +261,8 @@ typedef struct {
         never be re-verified from disk. */
 
     int max_parallel_connections; /*!<
-        Maximal number of parallel downloads. */
+        Maximal number of parallel downloads in the whole batch. The highest
+        per-handle limit, see LrHandleDownloads. */
 
     // Data
 
@@ -297,6 +301,7 @@ typedef struct {
  * | GSList *running_transfers   ---\    | int max_mirrors_to_try       |   |
  * +------------------------------+  |   | long allowed_mirror_failures |   |
  *                                   |   | long adaptivemirrorsorting   |   |
+ *                                   |   | int running_transfers        |   |
  *                                   |   +------------------------------+   |
  *                                   |                                      |
  *   /------------------------------/                                       |
@@ -380,6 +385,12 @@ can_retry_download(const LrHandleDownloads *handle_downloads, int num_of_tried_m
 }
 
 static gboolean
+handle_parallel_downloads_reached(const LrHandleDownloads *handle_downloads)
+{
+    return handle_downloads->running_transfers >= handle_downloads->max_parallel_connections;
+}
+
+static gboolean
 has_running_transfers(const LrMirror *mirror)
 {
     return mirror->running_transfers > 0;
@@ -431,16 +442,22 @@ all_mirrors_at_connection_limit(const LrHandleDownloads *handle_downloads)
     return TRUE;
 }
 
-/** Check if the mirrorlist of every handle used in this download has
- * reached its limit of parallel connections.
+/** Check if no handle used in this download can start another transfer,
+ * either because it already runs as many transfers as it allows or because
+ * all targets go through mirrors and its mirrorlist has reached its limit
+ * of parallel connections.
  */
 static gboolean
-all_handle_mirrorlists_at_connection_limit(LrDownload *dd)
+all_handles_at_connection_limit(LrDownload *dd)
 {
     for (GSList *elem = dd->handle_downloads; elem; elem = g_slist_next(elem)) {
         LrHandleDownloads *handle_downloads = elem->data;
-        if (!all_mirrors_at_connection_limit(handle_downloads))
-            return FALSE;
+        if (handle_parallel_downloads_reached(handle_downloads))
+            continue;
+        if (dd->all_targets_use_mirrors
+            && all_mirrors_at_connection_limit(handle_downloads))
+            continue;
+        return FALSE;
     }
 
     return TRUE;
@@ -1020,6 +1037,11 @@ select_next_target(LrDownload *dd,
                         "Empty mirrorlist and no basepath specified!");
             return FALSE;
         }
+
+        // Skip the target if its handle already runs as many transfers
+        // as the handle allows.
+        if (handle_parallel_downloads_reached(target->handle_downloads))
+            continue;
 
         // Skip the target if it has to go through a mirror and none of its
         // mirrors can take another connection. Only targets that use mirrors
@@ -1902,6 +1924,8 @@ prepare_next_transfer(LrDownload *dd, gboolean *candidatefound, GError **err)
         increase_running_transfers(target->mirror);
     }
 
+    target->handle_downloads->running_transfers++;
+
     // Set the state of header callback for this transfer
     target->headercb_state = LR_HCS_DEFAULT;
     g_free(target->transfer->headercb_interrupt_reason);
@@ -1994,10 +2018,9 @@ prepare_next_transfers(LrDownload *dd, GError **err)
     assert(!err || *err == NULL);
 
     while (free_slots > 0) {
-        // If every target goes through mirrors and no mirrorlist can
-        // take another connection, no waiting target can be started.
-        if (dd->all_targets_use_mirrors
-            && all_handle_mirrorlists_at_connection_limit(dd))
+        // If no handle can start another transfer, no waiting target
+        // can be started.
+        if (all_handles_at_connection_limit(dd))
             break;
 
         gboolean candidatefound;
@@ -2597,6 +2620,7 @@ transfer_error:
 
         dd->running_transfers = g_slist_remove(dd->running_transfers,
                                                (gconstpointer) target);
+        target->handle_downloads->running_transfers--;
         target->tried_mirrors = g_slist_append(target->tried_mirrors,
                                                target->mirror);
 
@@ -2930,22 +2954,9 @@ lr_download_internal(GSList *targets,
         return TRUE;
     }
 
-    // XXX: The maximal number of parallel connections is taken from
-    // the handle of the first target. Other options are applied per handle,
-    // see LrHandleDownloads.
-    LrHandle *lr_handle = ((LrDownloadTarget *) targets->data)->handle;
-
     // Prepare download data
     dd.failfast = failfast;
     dd.persist_checksum_cache = persist_checksum_cache;
-
-    if (lr_handle) {
-        dd.max_parallel_connections = lr_handle->maxparalleldownloads;
-    } else {
-        // No handle, this is allowed when a complete URL is passed
-        // via relative_url param.
-        dd.max_parallel_connections = LRO_MAXPARALLELDOWNLOADS_DEFAULT;
-    }
 
     dd.multi_handle = curl_multi_init();
     if (!dd.multi_handle) {
@@ -2992,6 +3003,17 @@ lr_download_internal(GSList *targets,
             dd.all_targets_use_mirrors = FALSE;
     }
     dd.targets = g_slist_reverse(dd.targets);
+
+    // Each handle limits the transfers of its own targets, and the batch as
+    // a whole never runs more than the highest of those limits. When every
+    // handle has the same limit, the batch thus runs exactly that many
+    // transfers.
+    dd.max_parallel_connections = 0;
+    for (GSList *elem = dd.handle_downloads; elem; elem = g_slist_next(elem)) {
+        LrHandleDownloads *handle_downloads = elem->data;
+        if (handle_downloads->max_parallel_connections > dd.max_parallel_connections)
+            dd.max_parallel_connections = handle_downloads->max_parallel_connections;
+    }
 
     dd.running_transfers = NULL;
 
