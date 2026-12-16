@@ -378,9 +378,10 @@ START_TEST(test_downloader_checksum)
 }
 END_TEST
 
-/* Answer every connection with the response until killed */
+/* Answer every connection with the response until killed. If notify_fd
+ * is not -1, write a byte to it for every connection. */
 static void
-http_server(int sock, const char *response)
+http_server(int sock, const char *response, int notify_fd)
 {
     for (;;) {
         char buf[4096];
@@ -388,10 +389,48 @@ http_server(int sock, const char *response)
         if (conn < 0)
             continue;
         ssize_t r = read(conn, buf, sizeof(buf));  // The request is ignored
+        // Notify before responding, so the byte is in the pipe by the time
+        // the client sees the response
+        if (notify_fd != -1)
+            r = write(notify_fd, "c", 1);
         r = write(conn, response, strlen(response));
         (void) r;
         close(conn);
     }
+}
+
+/* Listen on a free port of the loopback interface and serve the response
+ * from a child process. Returns the pid of the child. */
+static pid_t
+start_http_server(const char *response, int notify_fd, int *port)
+{
+    struct sockaddr_in addr = {0};
+    socklen_t addr_len = sizeof(addr);
+
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ck_assert_int_eq(bind(sock, (struct sockaddr *) &addr, sizeof(addr)), 0);
+    ck_assert_int_eq(listen(sock, 8), 0);
+    ck_assert_int_eq(getsockname(sock, (struct sockaddr *) &addr, &addr_len), 0);
+
+    pid_t server = fork();
+    ck_assert_int_ge(server, 0);
+    if (server == 0)
+        http_server(sock, response, notify_fd);
+    close(sock);
+
+    *port = ntohs(addr.sin_port);
+    return server;
+}
+
+static void
+stop_http_server(pid_t server)
+{
+    // SIGKILL: the server inherited check's SIGTERM handler, which would
+    // forward the signal to the whole process group
+    kill(server, SIGKILL);
+    waitpid(server, NULL, 0);
 }
 
 /* Header names are case-insensitive (HTTP/2 servers send them in lower
@@ -405,29 +444,16 @@ START_TEST(test_downloader_content_length_header)
                            "\r\n"
                            "hello world";
     const gint64 expected_sizes[] = {1000, 11};  // A wrong and the right size
-    struct sockaddr_in addr = {0};
-    socklen_t addr_len = sizeof(addr);
+    int port;
 
-    // Listen on a free port of the loopback interface
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    ck_assert_int_eq(bind(sock, (struct sockaddr *) &addr, sizeof(addr)), 0);
-    ck_assert_int_eq(listen(sock, 8), 0);
-    ck_assert_int_eq(getsockname(sock, (struct sockaddr *) &addr, &addr_len), 0);
-
-    pid_t server = fork();
-    ck_assert_int_ge(server, 0);
-    if (server == 0)
-        http_server(sock, response);
-    close(sock);
+    pid_t server = start_http_server(response, -1, &port);
 
     // No proxy for the local transfer
     LrHandle *handle = lr_handle_init();
     ck_assert_ptr_nonnull(handle);
     ck_assert(lr_handle_setopt(handle, NULL, LRO_PROXY, ""));
 
-    gchar *url = g_strdup_printf("http://127.0.0.1:%d/file", ntohs(addr.sin_port));
+    gchar *url = g_strdup_printf("http://127.0.0.1:%d/file", port);
     char *fn = lr_pathconcat(test_globals.tmpdir, "content_length_header", NULL);
     for (int i = 0; i < 2; i++) {
         GError *err = NULL;
@@ -447,10 +473,7 @@ START_TEST(test_downloader_content_length_header)
         g_slist_free_full(list, (GDestroyNotify) lr_downloadtarget_free);
     }
 
-    // SIGKILL: the server inherited check's SIGTERM handler, which would
-    // forward the signal to the whole process group
-    kill(server, SIGKILL);
-    waitpid(server, NULL, 0);
+    stop_http_server(server);
     lr_handle_free(handle);
     lr_free(fn);
     g_free(url);
