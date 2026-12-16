@@ -261,9 +261,6 @@ typedef struct {
     int max_connection_per_host; /*!<
         Maximal number of connections per host. -1 means no limit. */
 
-    long adaptivemirrorsorting; /*!<
-        See LRO_ADAPTIVEMIRRORSORTING */
-
     // Data
 
     CURLM *multi_handle; /*!<
@@ -2602,7 +2599,7 @@ transfer_error:
         if (target->mirror) {
             gboolean success = transfer_err == NULL;
             mirror_update_statistics(target->mirror, success);
-            if (dd->adaptivemirrorsorting)
+            if (target->handle_downloads->adaptivemirrorsorting)
                 sort_mirrors(target->lrmirrors, target->mirror, success, serious_error);
         }
 
@@ -2940,13 +2937,11 @@ lr_download_internal(GSList *targets,
     if (lr_handle) {
         dd.max_parallel_connections = lr_handle->maxparalleldownloads;
         dd.max_connection_per_host = lr_handle->maxdownloadspermirror;
-        dd.adaptivemirrorsorting = lr_handle->adaptivemirrorsorting;
     } else {
         // No handle, this is allowed when a complete URL is passed
         // via relative_url param.
         dd.max_parallel_connections = LRO_MAXPARALLELDOWNLOADS_DEFAULT;
         dd.max_connection_per_host = LRO_MAXDOWNLOADSPERMIRROR_DEFAULT;
-        dd.adaptivemirrorsorting = LRO_ADAPTIVEMIRRORSORTING_DEFAULT;
     }
 
     dd.multi_handle = curl_multi_init();
