@@ -261,12 +261,6 @@ typedef struct {
     int max_connection_per_host; /*!<
         Maximal number of connections per host. -1 means no limit. */
 
-    int max_mirrors_to_try; /*!<
-        Maximal number of mirrors to try. Number <= 0 means no limit. */
-
-    long allowed_mirror_failures; /*!<
-        See LRO_ALLOWEDMIRRORFAILURES */
-
     long adaptivemirrorsorting; /*!<
         See LRO_ADAPTIVEMIRRORSORTING */
 
@@ -298,7 +292,7 @@ typedef struct {
  * +------------------------------+
  * | int max_parallel_connections |
  * | int max_connection_par_host  |
- * | int max_mirrors_to_try       |      +------------------------------+
+ * |                              |      +------------------------------+
  * |                              |   /->|      LrHandleDownloads       |
  * |                              |  |   +------------------------------+
  * | CURLM *multi_handle          |  |   | LrHandle *handle             |
@@ -363,9 +357,9 @@ typedef struct {
  */
 
 static gboolean
-is_max_mirrors_unlimited(const LrDownload *download)
+is_max_mirrors_unlimited(const LrHandleDownloads *handle_downloads)
 {
-    return download->max_mirrors_to_try <= 0;
+    return handle_downloads->max_mirrors_to_try <= 0;
 }
 
 static gboolean
@@ -376,17 +370,17 @@ static gboolean
  * @param complete_path_or_baseurl determine type of download - mirrors or baseurl/fullpath
  * @return gboolean Return TRUE when another chance to download is allowed.
  */
-can_retry_download(const LrDownload *download, int num_of_tried_mirrors,
+can_retry_download(const LrHandleDownloads *handle_downloads, int num_of_tried_mirrors,
                    const char * complete_path_or_baseurl)
 {
     if (complete_path_or_baseurl) {
         if (g_str_has_prefix(complete_path_or_baseurl, "file:/")) {
             return FALSE;
         }
-        return download->allowed_mirror_failures > num_of_tried_mirrors;
+        return handle_downloads->allowed_mirror_failures > num_of_tried_mirrors;
     }
-    return is_max_mirrors_unlimited(download) ||
-           num_of_tried_mirrors < download->max_mirrors_to_try;
+    return is_max_mirrors_unlimited(handle_downloads) ||
+           num_of_tried_mirrors < handle_downloads->max_mirrors_to_try;
 }
 
 static gboolean
@@ -844,6 +838,8 @@ select_suitable_mirror(LrDownload *dd,
     assert(selected_mirror);
     assert(!err || *err == NULL);
 
+    const long allowed_mirror_failures = target->handle_downloads->allowed_mirror_failures;
+
     *selected_mirror = NULL;
     // mirrors_iterated is used to allow to use mirrors multiple times for a target
     unsigned mirrors_iterated = 0;
@@ -852,7 +848,7 @@ select_suitable_mirror(LrDownload *dd,
     //  Iterate over mirrors for the target. If no suitable mirror is found on
     //  the first iteration, relax the conditions (by allowing previously
     //  failing mirrors to be used again) and do additional iterations up to
-    //  number of allowed failures equal to dd->allowed_mirror_failures.
+    //  number of allowed failures of the target's handle.
     do {
         // Iterate over mirror for the target
         for (GSList *elem = target->lrmirrors; elem; elem = g_slist_next(elem)) {
@@ -868,8 +864,8 @@ select_suitable_mirror(LrDownload *dd,
                     continue;
                 }
                 if (c_mirror->successful_transfers == 0 &&
-                    dd->allowed_mirror_failures > 0 &&
-                    c_mirror->failed_transfers >= dd->allowed_mirror_failures)
+                    allowed_mirror_failures > 0 &&
+                    c_mirror->failed_transfers >= allowed_mirror_failures)
                 {
                     // Skip bad mirrors
                     g_debug("%s: Skipping bad mirror (%d failures and no success): %s",
@@ -929,8 +925,8 @@ select_suitable_mirror(LrDownload *dd,
             *selected_mirror = c_mirror;
             return TRUE;
         }
-    } while (reiterate && g_slist_length(target->tried_mirrors) < dd->allowed_mirror_failures &&
-    ++mirrors_iterated < dd->allowed_mirror_failures);
+    } while (reiterate && g_slist_length(target->tried_mirrors) < allowed_mirror_failures &&
+    ++mirrors_iterated < allowed_mirror_failures);
 
     if (!at_least_one_suitable_mirror_found) {
         // No suitable mirror even exists => Set transfer as failed
@@ -2665,7 +2661,7 @@ transfer_error:
                 // complete_url_in_path and target->baseurl doesn't have an alternatives like using
                 // mirrors, therefore they are handled differently
                 const char * complete_url_or_baseurl = complete_url_in_path ? target->target->path : target->target->baseurl;
-                if (can_retry_download(dd, num_of_tried_mirrors, complete_url_or_baseurl))
+                if (can_retry_download(target->handle_downloads, num_of_tried_mirrors, complete_url_or_baseurl))
                 {
                   // Try another mirror or retry
                   if (complete_url_or_baseurl) {
@@ -2944,16 +2940,12 @@ lr_download_internal(GSList *targets,
     if (lr_handle) {
         dd.max_parallel_connections = lr_handle->maxparalleldownloads;
         dd.max_connection_per_host = lr_handle->maxdownloadspermirror;
-        dd.max_mirrors_to_try = lr_handle->maxmirrortries;
-        dd.allowed_mirror_failures = lr_handle->allowed_mirror_failures;
         dd.adaptivemirrorsorting = lr_handle->adaptivemirrorsorting;
     } else {
         // No handle, this is allowed when a complete URL is passed
         // via relative_url param.
         dd.max_parallel_connections = LRO_MAXPARALLELDOWNLOADS_DEFAULT;
         dd.max_connection_per_host = LRO_MAXDOWNLOADSPERMIRROR_DEFAULT;
-        dd.max_mirrors_to_try = LRO_MAXMIRRORTRIES_DEFAULT;
-        dd.allowed_mirror_failures = LRO_ALLOWEDMIRRORFAILURES_DEFAULT;
         dd.adaptivemirrorsorting = LRO_ADAPTIVEMIRRORSORTING_DEFAULT;
     }
 
