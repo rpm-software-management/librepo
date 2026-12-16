@@ -215,12 +215,16 @@ Version contants
 .. data:: LRO_MAXPARALLELDOWNLOADS
 
     *Integer or None*. Maximum number of parallel downloads.
-    ``None`` sets default value.
+    ``None`` sets default value. When targets of more handles are
+    downloaded together, each handle limits the downloads of its own
+    targets and no more than the highest of the limits run at once.
 
 .. data:: LRO_MAXDOWNLOADSPERMIRROR
 
     *Integer or None*. Maximum number of parallel downloads per mirror.
-    ``None`` sets default value.
+    ``None`` sets default value. When targets of more handles are
+    downloaded together, each handle limits the connections to its
+    own mirrors.
 
 .. data:: LRO_VARSUB
 
