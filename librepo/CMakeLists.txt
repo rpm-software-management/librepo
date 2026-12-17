@@ -51,6 +51,7 @@ LIST(APPEND librepo_HEADERS
     ${CMAKE_CURRENT_BINARY_DIR}/downloadtarget.h)
 
 LIST(APPEND librepo_internal_HEADERS
+    checksum_internal.h
     downloader_internal.h
     downloadtarget_internal.h
     fastestmirror_internal.h
