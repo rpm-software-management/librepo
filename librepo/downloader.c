@@ -39,6 +39,7 @@
 #include <zck.h>
 #endif /* WITH_ZCHUNK */
 
+#include "checksum_internal.h"
 #include "downloader.h"
 #include "downloader_internal.h"
 #include "rcodes.h"
@@ -162,6 +163,9 @@ typedef struct {
     gboolean writecb_required_range_written; /*!<
         If a byte range was specified to download and the
         range was downloaded, it is TRUE. Otherwise FALSE. */
+    EVP_MD_CTX *chk_ctx; /*!<
+        Checksum of the data written by lr_writecb(), or NULL if the file
+        is read to verify it. See prepare_transfer_checksum(). */
 } LrTransfer;
 
 typedef struct {
@@ -714,6 +718,9 @@ lr_writecb(char *ptr, size_t size, size_t nmemb, void *userdata)
     if (range_start <= 0 && range_end <= 0) {
         // Write everything curl give to you
         target->transfer->writecb_recieved += all;
+        if (target->transfer->chk_ctx
+            && !EVP_DigestUpdate(target->transfer->chk_ctx, ptr, all))
+            g_clear_pointer(&target->transfer->chk_ctx, EVP_MD_CTX_free);
         return fwrite(ptr, size, nmemb, target->transfer->f);
     }
 
@@ -1552,6 +1559,7 @@ transfer_end(LrTarget *target)
     if (transfer->curl_rqheaders)
         curl_slist_free_all(transfer->curl_rqheaders);
     g_free(transfer->headercb_interrupt_reason);
+    EVP_MD_CTX_free(transfer->chk_ctx);
 
     target->transfer = NULL;
     lr_free(transfer);
@@ -1599,6 +1607,39 @@ open_target_file(LrTarget *target, GError **err)
     }
 
     return f;
+}
+
+/** Create the checksum context fed by lr_writecb(), unless the received
+ * data doesn't make the whole file (zchunk, byte ranges, a file with other
+ * data). Only for the first checksum: the others are needed only if it
+ * doesn't match.
+ */
+static void
+prepare_transfer_checksum(LrTarget *target)
+{
+    LrDownloadTarget *dtarget = target->target;
+    LrDownloadTargetChecksum *chksum = dtarget->checksums ? dtarget->checksums->data : NULL;
+    gint64 offset = target->resume && target->original_offset > 0 ? target->original_offset : 0;
+    FILE *f = target->transfer->f;
+    struct stat st;
+
+    // The received data is written from the stream position, so with the
+    // first offset bytes it must make the whole file
+    if (!chksum || !chksum->value || chksum->type == LR_CHECKSUM_UNKNOWN
+        || dtarget->is_zchunk || dtarget->range
+        || dtarget->byterangestart > 0 || dtarget->byterangeend > 0
+        || fstat(fileno(f), &st) == -1 || st.st_size != offset || ftell(f) != offset)
+        return;
+
+    target->transfer->chk_ctx = lr_checksum_ctx_new(chksum->type, NULL);
+
+    // A resumed download starts with the part already downloaded. Reading
+    // it moves the file offset, so seek back to where the data goes.
+    if (target->transfer->chk_ctx && offset > 0) {
+        if (!lr_checksum_ctx_update_fd(target->transfer->chk_ctx, fileno(f), NULL))
+            target->transfer->chk_ctx = NULL;
+        fseek(f, offset, SEEK_SET);
+    }
 }
 
 /** Prepare next transfer
@@ -1812,6 +1853,8 @@ prepare_next_transfer(LrDownload *dd, gboolean *candidatefound, GError **err)
         c_rc = curl_easy_setopt(h, CURLOPT_RANGE, target->target->range);
         assert(c_rc == CURLE_OK);
     }
+
+    prepare_transfer_checksum(target);
 
     // Prepare progress callback
     target->cb_return_code = LR_CB_OK;
@@ -2157,36 +2200,10 @@ check_finished_transfer_status(CURLMsg *msg,
 }
 
 
-static gchar *
-list_of_checksums_to_str(GSList *checksums)
-{
-    if (!checksums)
-        return NULL;
-
-    gchar *expected = g_strdup("");
-
-    // Prepare pretty messages with list of expected checksums
-    for (GSList *elem = checksums; elem; elem = g_slist_next(elem)) {
-        gchar *tmp = NULL;
-        LrDownloadTargetChecksum *chksum = elem->data;
-        if (!chksum || !chksum->value || chksum->type == LR_CHECKSUM_UNKNOWN)
-            continue;  // Bad checksum
-
-        const gchar *chtype_str = lr_checksum_type_to_str(chksum->type);
-        tmp = g_strconcat(expected, chksum->value, "(",
-                          chtype_str ? chtype_str : "UNKNOWN",
-                          ") ", NULL);
-        g_free(expected);
-        expected = tmp;
-    }
-
-    return expected;
-}
-
-
 static gboolean
 check_finished_transfer_checksum(int fd,
                                  GSList *checksums,
+                                 EVP_MD_CTX **chk_ctx,
                                  gboolean persist_checksum_cache,
                                  gboolean *checksum_matches,
                                  GError **transfer_err,
@@ -2194,33 +2211,38 @@ check_finished_transfer_checksum(int fd,
 {
     gboolean ret = TRUE;
     gboolean matches = TRUE;
-    GSList *calculated_chksums = NULL;
+    g_autoptr(GString) calculated_str = g_string_new(NULL);
+    g_autoptr(GString) expected_str = g_string_new(NULL);
 
     for (GSList *elem = checksums; elem; elem = g_slist_next(elem)) {
         LrDownloadTargetChecksum *chksum = elem->data;
-        LrDownloadTargetChecksum *calculated_chksum = NULL;
+        g_autofree gchar *digest = NULL;
         gchar *calculated = NULL;
 
         if (!chksum || !chksum->value || chksum->type == LR_CHECKSUM_UNKNOWN)
             continue;  // Bad checksum
 
-        lseek(fd, 0, SEEK_SET);
-        ret = lr_checksum_fd_compare(chksum->type,
+        // The first checksum may be already calculated by lr_writecb()
+        if (*chk_ctx && !(digest = lr_checksum_ctx_final(g_steal_pointer(chk_ctx), err)))
+            return FALSE;
+
+        ret = lr_checksum_digest_cmp(chksum->type,
                                      fd,
                                      chksum->value,
+                                     digest,
                                      persist_checksum_cache,
                                      &matches,
                                      &calculated,
                                      err);
         if (!ret)
-            goto cleanup;
+            return FALSE;
 
         // Store calculated checksum
-        calculated_chksum = lr_downloadtargetchecksum_new(chksum->type,
-                                                          calculated);
+        g_string_append_printf(calculated_str, "%s(%s) ", calculated,
+                               lr_checksum_type_to_str(chksum->type));
+        g_string_append_printf(expected_str, "%s(%s) ", chksum->value,
+                               lr_checksum_type_to_str(chksum->type));
         g_free(calculated);
-        calculated_chksums = g_slist_append(calculated_chksums,
-                                            calculated_chksum);
 
         if (matches) {
             // At least one checksum matches
@@ -2235,23 +2257,14 @@ check_finished_transfer_checksum(int fd,
 
     if (!matches) {
         // Checksums doesn't match
-        _cleanup_free_ gchar *calculated = NULL;
-        _cleanup_free_ gchar *expected = NULL;
-
-        calculated = list_of_checksums_to_str(calculated_chksums);
-        expected = list_of_checksums_to_str(checksums);
 
         // Set error message
         g_set_error(transfer_err,
                 LR_DOWNLOADER_ERROR,
                 LRE_BADCHECKSUM,
                 "Downloading successful, but checksum doesn't match. "
-                "Calculated: %s Expected: %s", calculated, expected);
+                "Calculated: %s Expected: %s", calculated_str->str, expected_str->str);
     }
-
-cleanup:
-    g_slist_free_full(calculated_chksums,
-                      (GDestroyNotify) lr_downloadtargetchecksum_free);
 
     return ret;
 }
@@ -2528,6 +2541,7 @@ check_transfer_statuses(LrDownload *dd, GError **err)
 
             ret = check_finished_transfer_checksum(fd,
                                                   target->target->checksums,
+                                                  &target->transfer->chk_ctx,
                                                   dd->persist_checksum_cache,
                                                   &matches,
                                                   &transfer_err,

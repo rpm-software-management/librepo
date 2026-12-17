@@ -6,6 +6,7 @@
 #include <string.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -18,6 +19,7 @@
 #include "librepo/util.h"
 #include "librepo/downloader.h"
 #include "librepo/handle_internal.h"
+#include "librepo/xattr_internal.h"
 
 #include "fixtures.h"
 #include "testsys.h"
@@ -457,6 +459,162 @@ START_TEST(test_downloader_content_length_header)
 }
 END_TEST
 
+#define STREAM_CONTENT      "foo\nbar\n\n"
+#define STREAM_MD5          "8b03476e0c92a803ed47e0817b2717ed"
+#define STREAM_MD5_WRONG    "00000000000000000000000000000000"
+#define STREAM_SHA256       "242218bd1466c1ab22e501d1e86bc906bacfd6943ded790ea8b2b040e618d81b"
+#define STREAM_SHA256_WRONG "0000000000000000000000000000000000000000000000000000000000000000"
+#define STREAM_SRC_NAME     "checksum_streaming_src"
+
+/* Create file fn with the first len bytes of STREAM_CONTENT followed by
+ * extra. If in_progress, mark it as being downloaded by librepo, so that
+ * the download can be resumed. */
+static void
+write_streaming_file(const char *fn, size_t len, const char *extra,
+                     gboolean in_progress)
+{
+    int fd = open(fn, O_CREAT | O_TRUNC | O_WRONLY, 0666);
+    ck_assert_int_ge(fd, 0);
+    ck_assert_int_eq(write(fd, STREAM_CONTENT, len), len);
+    ck_assert_int_eq(write(fd, extra, strlen(extra)), strlen(extra));
+    if (in_progress
+        && FSETXATTR(fd, "user.librepo.downloadinprogress", "1", 1, 0) == -1)
+        ck_assert_msg(errno == ENOTSUP, "FSETXATTR failed: %s",
+                      g_strerror(errno));
+    close(fd);
+}
+
+/* Keep the message of the mirror failure */
+static int
+streaming_mirror_failure(void *clientp, const char *msg,
+                         G_GNUC_UNUSED const char *url)
+{
+    gchar **failure = clientp;
+    g_free(*failure);
+    *failure = g_strdup(msg);
+    return LR_CB_OK;
+}
+
+/* Download STREAM_CONTENT into the file name in the temporary directory
+ * with the given checksums (NULL to omit one, verified in this order).
+ * The file may already exist. err_part is a part of the expected error
+ * message or NULL if the download must succeed. */
+static void
+run_streaming_checksum_case(const char *name,
+                            const char *md5,
+                            const char *sha256,
+                            gboolean resume,
+                            const char *err_part)
+{
+    LrHandle *handle = lr_handle_init();
+    GSList *checksums = NULL;
+    GSList *list = NULL;
+    LrDownloadTarget *target;
+    GError *err = NULL;
+    char *urls[] = {NULL, NULL};
+    char *dst = lr_pathconcat(test_globals.tmpdir, name, NULL);
+    gchar *failure = NULL;
+    char buf[256];
+    ssize_t len;
+    int fd;
+
+    urls[0] = g_strdup_printf("file://%s/", test_globals.tmpdir);
+    ck_assert(lr_handle_setopt(handle, NULL, LRO_URLS, urls));
+    lr_handle_prepare_internal_mirrorlist(handle, FALSE, &err);
+    ck_assert_ptr_null(err);
+
+    if (md5)
+        checksums = g_slist_append(checksums,
+            lr_downloadtargetchecksum_new(LR_CHECKSUM_MD5, md5));
+    if (sha256)
+        checksums = g_slist_append(checksums,
+            lr_downloadtargetchecksum_new(LR_CHECKSUM_SHA256, sha256));
+
+    fd = open(dst, O_CREAT | O_RDWR, 0666);
+    ck_assert_int_ge(fd, 0);
+    target = lr_downloadtarget_new(handle, STREAM_SRC_NAME, NULL, fd, NULL,
+                                   checksums, 0, resume, NULL, &failure, NULL,
+                                   streaming_mirror_failure, NULL, 0, 0, NULL,
+                                   FALSE, FALSE);
+    list = g_slist_append(list, target);
+    ck_assert(lr_download(list, FALSE, &err));
+    ck_assert_ptr_null(err);
+
+    if (err_part) {
+        ck_assert_msg(target->err, "%s: Download didn't fail", name);
+        ck_assert_msg(failure && strstr(failure, err_part),
+                      "%s: Expected error \"%s\", got: %s",
+                      name, err_part, failure);
+    } else {
+        ck_assert_msg(!target->err, "%s: Unexpected error: %s",
+                      name, target->err);
+        len = pread(fd, buf, sizeof(buf), 0);
+        ck_assert_msg(len == (ssize_t) strlen(STREAM_CONTENT)
+                      && !memcmp(buf, STREAM_CONTENT, len),
+                      "%s: Unexpected file content", name);
+    }
+
+    g_slist_free_full(list, (GDestroyNotify) lr_downloadtarget_free);
+    close(fd);
+    lr_handle_free(handle);
+    g_free(urls[0]);
+    g_free(dst);
+    g_free(failure);
+}
+
+/* The checksum is calculated from the received data, except where that
+ * isn't the whole file. */
+START_TEST(test_downloader_checksum_streaming)
+{
+    char *fn;
+    char buf[256];
+    ssize_t len;
+
+    fn = lr_pathconcat(test_globals.tmpdir, STREAM_SRC_NAME, NULL);
+    write_streaming_file(fn, strlen(STREAM_CONTENT), "", FALSE);
+    g_free(fn);
+
+    // A matching checksum is cached in the extended attributes
+    run_streaming_checksum_case("checksum_streaming_1", NULL, STREAM_SHA256,
+                                FALSE, NULL);
+    fn = lr_pathconcat(test_globals.tmpdir, "checksum_streaming_1", NULL);
+    len = GETXATTR(fn, XATTR_CHKSUM_PREFIX "sha256", buf, sizeof(buf)-1);
+    if (len >= 0) {
+        buf[len] = 0;
+        ck_assert_str_eq(buf, STREAM_SHA256);
+    } else {
+        ck_assert_msg(errno == ENOTSUP, "Reading the cached checksum failed: %s",
+                      g_strerror(errno));
+    }
+    g_free(fn);
+
+    // Only the first checksum is calculated from the received data, the
+    // second one by reading the file
+    run_streaming_checksum_case("checksum_streaming_2", STREAM_MD5_WRONG,
+                                STREAM_SHA256, FALSE, NULL);
+    run_streaming_checksum_case("checksum_streaming_3", STREAM_MD5_WRONG,
+                                STREAM_SHA256_WRONG, FALSE,
+                                "Calculated: " STREAM_MD5 "(md5) "
+                                STREAM_SHA256 "(sha256)  Expected: "
+                                STREAM_MD5_WRONG "(md5) "
+                                STREAM_SHA256_WRONG "(sha256) ");
+
+    // The already downloaded part of a resumed file is calculated first
+    fn = lr_pathconcat(test_globals.tmpdir, "checksum_streaming_4", NULL);
+    write_streaming_file(fn, strlen(STREAM_CONTENT) - 3, "", TRUE);
+    g_free(fn);
+    run_streaming_checksum_case("checksum_streaming_4", NULL, STREAM_SHA256,
+                                TRUE, NULL);
+
+    // The file has other data after the received data
+    fn = lr_pathconcat(test_globals.tmpdir, "checksum_streaming_5", NULL);
+    write_streaming_file(fn, strlen(STREAM_CONTENT), "other data", FALSE);
+    g_free(fn);
+    run_streaming_checksum_case("checksum_streaming_5", NULL, STREAM_SHA256,
+                                FALSE, "checksum doesn't match");
+}
+END_TEST
+
 Suite *
 downloader_suite(void)
 {
@@ -479,6 +637,7 @@ downloader_local_suite(void)
     Suite *s = suite_create("downloader_local");
     TCase *tc = tcase_create("Main");
     tcase_add_test(tc, test_downloader_content_length_header);
+    tcase_add_test(tc, test_downloader_checksum_streaming);
     suite_add_tcase(s, tc);
     return s;
 }
