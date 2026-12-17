@@ -12,6 +12,7 @@
 
 #include "librepo/util.h"
 #include "librepo/checksum.h"
+#include "librepo/checksum_internal.h"
 #include "librepo/xattr_internal.h"
 
 #include "fixtures.h"
@@ -86,6 +87,61 @@ START_TEST(test_checksum_fd)
     test_checksum(file, LR_CHECKSUM_SHA384, CHKS_VAL_01_SHA384);
     test_checksum(file, LR_CHECKSUM_SHA512, CHKS_VAL_01_SHA512);
 
+    ck_assert_msg(remove(file) == 0, "Cannot delete temporary test file");
+    g_free(file);
+}
+END_TEST
+
+START_TEST(test_checksum_ctx)
+{
+    static const struct {
+        LrChecksumType type;
+        const char *expected;
+    } tests[] = {
+        {LR_CHECKSUM_MD5,    CHKS_VAL_01_MD5},
+        {LR_CHECKSUM_SHA1,   CHKS_VAL_01_SHA1},
+        {LR_CHECKSUM_SHA224, CHKS_VAL_01_SHA224},
+        {LR_CHECKSUM_SHA256, CHKS_VAL_01_SHA256},
+        {LR_CHECKSUM_SHA384, CHKS_VAL_01_SHA384},
+        {LR_CHECKSUM_SHA512, CHKS_VAL_01_SHA512},
+    };
+    const char *content = CHKS_CONTENT_01;
+    size_t len = strlen(content);
+    GError *tmp_err = NULL;
+    EVP_MD_CTX *ctx;
+    char *checksum;
+    char *file;
+    int fd;
+
+    file = lr_pathconcat(test_globals.tmpdir, "/test_checksum_ctx", NULL);
+    build_test_file(file, content);
+    fd = open(file, O_RDONLY);
+    ck_assert_int_ge(fd, 0);
+
+    for (size_t t = 0; t < G_N_ELEMENTS(tests); t++) {
+        // The whole file
+        ctx = lr_checksum_ctx_new(tests[t].type, &tmp_err);
+        ck_assert_ptr_nonnull(ctx);
+        ck_assert(lr_checksum_ctx_update_fd(ctx, fd, &tmp_err));
+        checksum = lr_checksum_ctx_final(ctx, &tmp_err);
+        ck_assert_ptr_null(tmp_err);
+        ck_assert_str_eq(checksum, tests[t].expected);
+        lr_free(checksum);
+
+        // The checksum must not depend on how the data was split
+        for (size_t chunk = 1; chunk <= len; chunk++) {
+            ctx = lr_checksum_ctx_new(tests[t].type, &tmp_err);
+            ck_assert_ptr_nonnull(ctx);
+            for (size_t off = 0; off < len; off += chunk)
+                ck_assert(EVP_DigestUpdate(ctx, content + off, MIN(chunk, len - off)));
+            checksum = lr_checksum_ctx_final(ctx, &tmp_err);
+            ck_assert_ptr_null(tmp_err);
+            ck_assert_str_eq(checksum, tests[t].expected);
+            lr_free(checksum);
+        }
+    }
+
+    close(fd);
     ck_assert_msg(remove(file) == 0, "Cannot delete temporary test file");
     g_free(file);
 }
@@ -300,6 +356,7 @@ checksum_suite(void)
     Suite *s = suite_create("checksum");
     TCase *tc = tcase_create("Main");
     tcase_add_test(tc, test_checksum_fd);
+    tcase_add_test(tc, test_checksum_ctx);
     tcase_add_test(tc, test_cached_checksum_matches);
     tcase_add_test(tc, test_cached_checksum_value);
     tcase_add_test(tc, test_cached_checksum_clear);
