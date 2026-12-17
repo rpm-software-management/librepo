@@ -39,6 +39,18 @@ lr_checksum_ctx_update_fd(EVP_MD_CTX *ctx, int fd, GError **err);
 char *
 lr_checksum_ctx_final(EVP_MD_CTX *ctx, GError **err);
 
+/** Like lr_checksum_fd_compare(), but if digest is not NULL, it is used as
+ * the checksum of the file instead of reading the file. */
+gboolean
+lr_checksum_digest_cmp(LrChecksumType type,
+                       int fd,
+                       const char *expected,
+                       const char *digest,
+                       gboolean caching,
+                       gboolean *matches,
+                       gchar **calculated,
+                       GError **err);
+
 G_END_DECLS
 
 #endif

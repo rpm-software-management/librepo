@@ -238,6 +238,20 @@ lr_checksum_fd_compare(LrChecksumType type,
                        gchar **calculated,
                        GError **err)
 {
+    return lr_checksum_digest_cmp(type, fd, expected, NULL, caching,
+                                  matches, calculated, err);
+}
+
+gboolean
+lr_checksum_digest_cmp(LrChecksumType type,
+                       int fd,
+                       const char *expected,
+                       const char *digest,
+                       gboolean caching,
+                       gboolean *matches,
+                       gchar **calculated,
+                       GError **err)
+{
     assert(fd >= 0);
     assert(!err || *err == NULL);
 
@@ -296,7 +310,7 @@ lr_checksum_fd_compare(LrChecksumType type,
         }
     }
 
-    char *checksum = lr_checksum_fd(type, fd, err);
+    char *checksum = digest ? g_strdup(digest) : lr_checksum_fd(type, fd, err);
     if (!checksum)
         return FALSE;
 
