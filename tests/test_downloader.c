@@ -457,6 +457,110 @@ START_TEST(test_downloader_content_length_header)
 }
 END_TEST
 
+/* The test below only makes sense when the connection cache is shared
+ * (curl >= 8.3.0); without it every lr_download() call opens its own
+ * TCP connection and the DNS-only sharing cannot change that. */
+#ifdef LR_CURL_SHARED_CONNECT
+
+/* Answer requests on one connection with the response until the client
+ * closes it (HTTP/1.1 keep-alive), so curl can reuse the connection.
+ * Write a byte to notify_fd for every accepted connection. */
+static void
+http_server_keepalive(int sock, int notify_fd)
+{
+    static const char response[] = "HTTP/1.1 200 OK\r\n"
+                                   "content-length:11\r\n"
+                                   "\r\n"
+                                   "hello world";
+    for (;;) {
+        char buf[4096];
+        int conn = accept(sock, NULL, NULL);
+        if (conn < 0)
+            continue;
+        if (notify_fd != -1) {
+            ssize_t r = write(notify_fd, "c", 1);
+            (void) r;
+        }
+        // The request is ignored; one read per request is enough because
+        // the client waits for the response before sending the next one
+        while (read(conn, buf, sizeof(buf)) > 0) {
+            ssize_t r = write(conn, response, sizeof(response) - 1);
+            (void) r;
+        }
+        close(conn);
+    }
+}
+
+/* Connections must be reused between lr_download() calls that use the
+ * same handle: the handle pools DNS and connections in a curl share
+ * handle, otherwise every call would pay a new TCP connection. */
+START_TEST(test_downloader_connection_reuse_across_calls)
+{
+    struct sockaddr_in addr = {0};
+    socklen_t addr_len = sizeof(addr);
+    int notify[2];
+
+    // Listen on a free port of the loopback interface
+    ck_assert_int_eq(pipe(notify), 0);
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ck_assert_int_eq(bind(sock, (struct sockaddr *) &addr, sizeof(addr)), 0);
+    ck_assert_int_eq(listen(sock, 8), 0);
+    ck_assert_int_eq(getsockname(sock, (struct sockaddr *) &addr, &addr_len), 0);
+
+    pid_t server = fork();
+    ck_assert_int_ge(server, 0);
+    if (server == 0)
+        http_server_keepalive(sock, notify[1]);
+    close(sock);
+    close(notify[1]);
+
+    // No proxy for the local transfer
+    LrHandle *handle = lr_handle_init();
+    ck_assert_ptr_nonnull(handle);
+    ck_assert(lr_handle_setopt(handle, NULL, LRO_PROXY, ""));
+
+    gchar *url = g_strdup_printf("http://127.0.0.1:%d/file", ntohs(addr.sin_port));
+    for (int call = 0; call < 3; call++) {
+        GError *err = NULL;
+        FILE *file = tmpfile();
+        ck_assert_ptr_nonnull(file);
+        LrDownloadTarget *t = lr_downloadtarget_new(handle, url, NULL,
+                                                    fileno(file), NULL, NULL,
+                                                    11, FALSE, NULL, NULL,
+                                                    NULL, NULL, NULL, 0, 0,
+                                                    NULL, FALSE, FALSE);
+        ck_assert_ptr_nonnull(t);
+        GSList *list = g_slist_append(NULL, t);
+        ck_assert(lr_download(list, FALSE, &err));
+        ck_assert_ptr_null(err);
+        ck_assert_msg(t->err == NULL, "Unexpected error: %s", t->err);
+        g_slist_free_full(list, (GDestroyNotify) lr_downloadtarget_free);
+        fclose(file);
+    }
+
+    // SIGKILL: the server inherited check's SIGTERM handler, which would
+    // forward the signal to the whole process group
+    kill(server, SIGKILL);
+    waitpid(server, NULL, 0);
+
+    int connections = 0;
+    char c;
+    while (read(notify[0], &c, 1) == 1)
+        connections++;
+    close(notify[0]);
+    ck_assert_msg(connections == 1,
+                  "Connections were not reused across lr_download() "
+                  "calls: %d connections for 3 calls", connections);
+
+    lr_handle_free(handle);
+    g_free(url);
+}
+END_TEST
+
+#endif /* LR_CURL_SHARED_CONNECT */
+
 Suite *
 downloader_suite(void)
 {
@@ -479,6 +583,9 @@ downloader_local_suite(void)
     Suite *s = suite_create("downloader_local");
     TCase *tc = tcase_create("Main");
     tcase_add_test(tc, test_downloader_content_length_header);
+#ifdef LR_CURL_SHARED_CONNECT
+    tcase_add_test(tc, test_downloader_connection_reuse_across_calls);
+#endif
     suite_add_tcase(s, tc);
     return s;
 }

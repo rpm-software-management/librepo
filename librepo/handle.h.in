@@ -533,12 +533,21 @@ typedef enum {
 } LrHandleInfoOption; /*!< Handle info options */
 
 /** Return new handle.
+ * The handle pools the DNS cache and the connections of all transfers
+ * made from it (with libcurl that supports sharing the connection
+ * cache), so successive downloads - lr_download(), lr_handle_perform(),
+ * ... - can reuse an existing connection to a server instead of paying
+ * a new TCP/TLS handshake. Connections stay in the pool as long as the
+ * handle exists.
  * @return              New allocated handle.
  */
 LrHandle *
 lr_handle_init(void);
 
 /** Frees handle and its content.
+ * Do not free the handle while a download created from it is still
+ * running: its connection pool cannot be destroyed then and is leaked
+ * with a warning.
  * @param handle        Handle.
  */
 void

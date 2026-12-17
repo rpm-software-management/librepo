@@ -58,6 +58,23 @@
   #define LR_PKCS11_TYPE "ENG"
 #endif
 
+static void
+lr_share_lock_cb(CURL *handle G_GNUC_UNUSED,
+                 curl_lock_data data,
+                 curl_lock_access access G_GNUC_UNUSED,
+                 void *userptr)
+{
+    GMutex *mutexes = userptr;
+    g_mutex_lock(&mutexes[data]);
+}
+
+static void
+lr_share_unlock_cb(CURL *handle G_GNUC_UNUSED, curl_lock_data data, void *userptr)
+{
+    GMutex *mutexes = userptr;
+    g_mutex_unlock(&mutexes[data]);
+}
+
 CURL *
 lr_get_curl_handle()
 {
@@ -145,6 +162,27 @@ lr_handle_init(void)
     handle->cachedir = NULL;
     handle->preservetime = 0;
 
+    handle->curl_share = curl_share_init();
+    if (handle->curl_share) {
+        handle->share_mutexes = g_new(GMutex, CURL_LOCK_DATA_LAST);
+        for (int i = 0; i < CURL_LOCK_DATA_LAST; i++)
+            g_mutex_init(&handle->share_mutexes[i]);
+        curl_share_setopt(handle->curl_share,
+                          CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+#ifdef LR_CURL_SHARED_CONNECT
+        /* Set by CMake for curl >= 8.3.0, see CMakeLists.txt */
+        curl_share_setopt(handle->curl_share,
+                          CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
+#endif
+        curl_share_setopt(handle->curl_share,
+                          CURLSHOPT_LOCKFUNC, lr_share_lock_cb);
+        curl_share_setopt(handle->curl_share,
+                          CURLSHOPT_UNLOCKFUNC, lr_share_unlock_cb);
+        curl_share_setopt(handle->curl_share,
+                          CURLSHOPT_USERDATA, handle->share_mutexes);
+        curl_easy_setopt(curl, CURLOPT_SHARE, handle->curl_share);
+    }
+
     return handle;
 }
 
@@ -155,6 +193,20 @@ lr_handle_free(LrHandle *handle)
         return;
     if (handle->curl_handle)
         curl_easy_cleanup(handle->curl_handle);
+    if (handle->curl_share) {
+        CURLSHcode share_rc = curl_share_cleanup(handle->curl_share);
+        if (share_rc == CURLSHE_OK) {
+            for (int i = 0; i < CURL_LOCK_DATA_LAST; i++)
+                g_mutex_clear(&handle->share_mutexes[i]);
+            g_free(handle->share_mutexes);
+        } else {
+            g_warning("%s: Handle freed while a download created from it "
+                      "is still running (curl error %d). Its connection "
+                      "pool is leaked. Free the handle only after every "
+                      "lr_download() using it has finished.",
+                      __func__, (int)share_rc);
+        }
+    }
     if (handle->mirrorlist_fd != -1)
         close(handle->mirrorlist_fd);
     if (handle->metalink_fd != -1)
