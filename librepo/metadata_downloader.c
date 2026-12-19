@@ -550,6 +550,37 @@ propagate_metalink_or_mirrorlist_download_targets(GSList *download_targets, GErr
     return TRUE;
 }
 
+/** Metalink and mirrorlist files are downloaded from a single URL
+ * (mirror), so their allowed_mirror_failures are multiplied by this
+ * factor to give them extra retries. See lr_download_metadata().
+ */
+#define LR_METADATA_RETRY_MULTIPLIER 3
+
+/** Multiply allowed_mirror_failures of every handle used by the targets
+ * by LR_METADATA_RETRY_MULTIPLIER, or divide it back if restore is TRUE.
+ * Each handle is changed only once, even if more targets use it.
+ */
+static void
+scale_allowed_mirror_failures(GSList *targets, gboolean restore)
+{
+    GHashTable *handles = g_hash_table_new(NULL, NULL);
+
+    for (GSList *elem = targets; elem; elem = g_slist_next(elem)) {
+        LrMetadataTarget *target = elem->data;
+        LrHandle *handle = target->handle;
+
+        if (!handle || !g_hash_table_add(handles, handle))
+            continue;
+
+        if (restore)
+            handle->allowed_mirror_failures /= LR_METADATA_RETRY_MULTIPLIER;
+        else
+            handle->allowed_mirror_failures *= LR_METADATA_RETRY_MULTIPLIER;
+    }
+
+    g_hash_table_destroy(handles);
+}
+
 gboolean
 lr_download_metadata(GSList *targets,
                      GError **err)
@@ -599,17 +630,15 @@ lr_download_metadata(GSList *targets,
     // To match commit 12d0b4 (retry the metalink/mirrorlist download 3x times)
     // multiply allowed_mirror_failures by 3. Since each metalink/mirrorlist has
     // exactly one url (mirror) it has the same effect.
-    // Modify the first handle becasue that is where lr_download takes the config from.
-    LrHandle *first_lr_handle = ((LrDownloadTarget *) targets->data)->handle;
-    first_lr_handle->allowed_mirror_failures *= 3;
+    scale_allowed_mirror_failures(targets, FALSE);
 
     if (!lr_download(download_targets, FALSE, err)) {
-        first_lr_handle->allowed_mirror_failures /= 3;
+        scale_allowed_mirror_failures(targets, TRUE);
         restore_handle_callbacks(targets, handle_callbacks_backups);
         return cleanup(download_targets, err);
     }
     // Restore previous value.
-    first_lr_handle->allowed_mirror_failures /= 3;
+    scale_allowed_mirror_failures(targets, TRUE);
 
     if (!propagate_metalink_or_mirrorlist_download_targets(download_targets, err)) {
         restore_handle_callbacks(targets, handle_callbacks_backups);

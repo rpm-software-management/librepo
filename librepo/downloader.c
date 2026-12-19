@@ -99,13 +99,36 @@ typedef enum {
         The zchunk file is finished being downloaded. */
 } LrZckState;
 
+/** Per-handle state of a download batch.
+ *
+ * The per-handle counterpart of LrDownload: the list of LrMirrors built
+ * from the handle's internal mirrorlist, a snapshot of the handle's
+ * download options (taken at batch start so that later changes to the
+ * handle cannot affect a batch that is already running), and the state
+ * used by the parallel download scheduling. One instance is shared by
+ * all targets that use the handle (including a NULL handle, when a
+ * target carries a complete URL) and is freed when the batch ends.
+ */
 typedef struct {
     LrHandle *handle; /*!<
         Handle (could be NULL) */
     GSList *lrmirrors; /*!<
         List of LrMirrors created from the handle internal mirrorlist
         (could be NULL) */
-} LrHandleMirrors;
+    int max_parallel_connections; /*!<
+        Maximal number of parallel downloads of targets that use the handle. */
+    int max_connection_per_host; /*!<
+        Maximal number of connections per host. -1 means no limit. */
+    int max_mirrors_to_try; /*!<
+        Maximal number of mirrors to try. Number <= 0 means no limit. */
+    long allowed_mirror_failures; /*!<
+        See LRO_ALLOWEDMIRRORFAILURES */
+    long adaptivemirrorsorting; /*!<
+        See LRO_ADAPTIVEMIRRORSORTING */
+    int running_transfers; /*!<
+        How many transfers of targets that use the handle are currently
+        in progress. */
+} LrHandleDownloads;
 
 typedef struct {
     LrInternalMirror *mirror; /*!<
@@ -199,6 +222,10 @@ typedef struct {
         List of all available mirors (LrMirror *).
         This list is generated from LrHandle related to this target
         and is common for all targets that uses the handle. */
+    LrHandleDownloads *handle_downloads; /*!<
+        Per-handle download state of the handle associated with this
+        target. Shared by all targets that use the handle.
+        See LrHandleDownloads. */
     LrHandle *handle; /*!<
         LrHandle associated with this target */
     LrHeaderCbState headercb_state; /*!<
@@ -234,27 +261,17 @@ typedef struct {
         never be re-verified from disk. */
 
     int max_parallel_connections; /*!<
-        Maximal number of parallel downloads. */
-
-    int max_connection_per_host; /*!<
-        Maximal number of connections per host. -1 means no limit. */
-
-    int max_mirrors_to_try; /*!<
-        Maximal number of mirrors to try. Number <= 0 means no limit. */
-
-    long allowed_mirror_failures; /*!<
-        See LRO_ALLOWEDMIRRORFAILURES */
-
-    long adaptivemirrorsorting; /*!<
-        See LRO_ADAPTIVEMIRRORSORTING */
+        Maximal number of parallel downloads in the whole batch. The highest
+        per-handle limit, see LrHandleDownloads. */
 
     // Data
 
     CURLM *multi_handle; /*!<
         Curl Multi handle */
 
-    GSList *handle_mirrors; /*!<
-        All mirrors (list of pointers to LrHandleMirrors structures) */
+    GSList *handle_downloads; /*!<
+        Per-handle download states of all handles used in this batch
+        (list of pointers to LrHandleDownloads structures) */
 
     GSList *targets; /*!<
         List of all targets (list of pointers to LrTarget stuctures) */
@@ -274,20 +291,22 @@ typedef struct {
  * |           LrDownload         |
  * +------------------------------+
  * | int max_parallel_connections |
- * | int max_connection_par_host  |
- * | int max_mirrors_to_try       |      +-------------------+
- * |                              |   /->|  LrHandleMirrors  |
- * |                              |  |   +-------------------+
- * | CURLM *multi_handle          |  |   | LrHandle *handle  |
- * |                              |  |   | GSList *lrmirrors --\
- * | GSList *handle_mirrors      ---/    +-------------------+ |
- * | GSList *targets             --\                           |
- * | GSList *running_transfers   ---\                          |
- * +------------------------------+  |                         |
- *                                   |                         |
- *   /------------------------------/                          |
- *  |                                                          |
- *  |                         /--------------------------------/
+ * |                              |      +------------------------------+
+ * |                              |   /->|      LrHandleDownloads       |
+ * |                              |  |   +------------------------------+
+ * | CURLM *multi_handle          |  |   | LrHandle *handle             |
+ * |                              |  |   | GSList *lrmirrors          ------\
+ * | GSList *handle_downloads    ---/    | int max_parallel_connections |   |
+ * | GSList *targets             --\     | int max_connection_per_host  |   |
+ * | GSList *running_transfers   ---\    | int max_mirrors_to_try       |   |
+ * +------------------------------+  |   | long allowed_mirror_failures |   |
+ *                                   |   | long adaptivemirrorsorting   |   |
+ *                                   |   | int running_transfers        |   |
+ *                                   |   +------------------------------+   |
+ *                                   |                                      |
+ *   /------------------------------/                                       |
+ *  |                                                                       |
+ *  |                         /---------------------------------------------/
  *  |                        \/
  *  |          +------------------------------------+
  *  |          |              LrMirror              |
@@ -339,9 +358,9 @@ typedef struct {
  */
 
 static gboolean
-is_max_mirrors_unlimited(const LrDownload *download)
+is_max_mirrors_unlimited(const LrHandleDownloads *handle_downloads)
 {
-    return download->max_mirrors_to_try <= 0;
+    return handle_downloads->max_mirrors_to_try <= 0;
 }
 
 static gboolean
@@ -352,17 +371,23 @@ static gboolean
  * @param complete_path_or_baseurl determine type of download - mirrors or baseurl/fullpath
  * @return gboolean Return TRUE when another chance to download is allowed.
  */
-can_retry_download(const LrDownload *download, int num_of_tried_mirrors,
+can_retry_download(const LrHandleDownloads *handle_downloads, int num_of_tried_mirrors,
                    const char * complete_path_or_baseurl)
 {
     if (complete_path_or_baseurl) {
         if (g_str_has_prefix(complete_path_or_baseurl, "file:/")) {
             return FALSE;
         }
-        return download->allowed_mirror_failures > num_of_tried_mirrors;
+        return handle_downloads->allowed_mirror_failures > num_of_tried_mirrors;
     }
-    return is_max_mirrors_unlimited(download) ||
-           num_of_tried_mirrors < download->max_mirrors_to_try;
+    return is_max_mirrors_unlimited(handle_downloads) ||
+           num_of_tried_mirrors < handle_downloads->max_mirrors_to_try;
+}
+
+static gboolean
+handle_parallel_downloads_reached(const LrHandleDownloads *handle_downloads)
+{
+    return handle_downloads->running_transfers >= handle_downloads->max_parallel_connections;
 }
 
 static gboolean
@@ -401,14 +426,15 @@ is_parallel_connections_limited_and_reached(const LrMirror *mirror)
  * without being examined one by one.
  */
 static gboolean
-all_mirrors_at_connection_limit(LrDownload *dd, GSList *lrmirrors)
+all_mirrors_at_connection_limit(const LrHandleDownloads *handle_downloads)
 {
-    for (GSList *elem = lrmirrors; elem; elem = g_slist_next(elem)) {
+    for (GSList *elem = handle_downloads->lrmirrors; elem; elem = g_slist_next(elem)) {
         LrMirror *mirror = elem->data;
         // An untouched mirror has allowed_parallel_connections set to 0, which
         // would look like a reached limit, so initialize it first - exactly as
         // select_suitable_mirror() does before the same test.
-        init_once_allowed_parallel_connections(mirror, dd->max_connection_per_host);
+        init_once_allowed_parallel_connections(mirror,
+                                               handle_downloads->max_connection_per_host);
         if (!is_parallel_connections_limited_and_reached(mirror))
             return FALSE;
     }
@@ -416,16 +442,22 @@ all_mirrors_at_connection_limit(LrDownload *dd, GSList *lrmirrors)
     return TRUE;
 }
 
-/** Check if the mirrorlist of every handle used in this download has
- * reached its limit of parallel connections.
+/** Check if no handle used in this download can start another transfer,
+ * either because it already runs as many transfers as it allows or because
+ * all targets go through mirrors and its mirrorlist has reached its limit
+ * of parallel connections.
  */
 static gboolean
-all_handle_mirrorlists_at_connection_limit(LrDownload *dd)
+all_handles_at_connection_limit(LrDownload *dd)
 {
-    for (GSList *elem = dd->handle_mirrors; elem; elem = g_slist_next(elem)) {
-        LrHandleMirrors *handle_mirrors = elem->data;
-        if (!all_mirrors_at_connection_limit(dd, handle_mirrors->lrmirrors))
-            return FALSE;
+    for (GSList *elem = dd->handle_downloads; elem; elem = g_slist_next(elem)) {
+        LrHandleDownloads *handle_downloads = elem->data;
+        if (handle_parallel_downloads_reached(handle_downloads))
+            continue;
+        if (dd->all_targets_use_mirrors
+            && all_mirrors_at_connection_limit(handle_downloads))
+            continue;
+        return FALSE;
     }
 
     return TRUE;
@@ -444,9 +476,9 @@ mirror_update_statistics(LrMirror *mirror, gboolean transfer_success)
 /** Create GSList of LrMirrors (if it doesn't exist) for a handle.
  * If the list already exists (if more targets use the same handle)
  * then just set the list to the current target.
- * If the list doesn't exist yet, create it then create a mapping between
- * the list and the handle (LrHandleMirrors) and set the list to
- * the current target.
+ * If the list doesn't exist yet, create it then create the per-handle
+ * download state (LrHandleDownloads) that owns the list and set both
+ * to the current target.
  */
 static GSList *
 lr_prepare_lrmirrors(GSList *list, LrTarget *target)
@@ -454,10 +486,11 @@ lr_prepare_lrmirrors(GSList *list, LrTarget *target)
     LrHandle *handle = target->handle;
 
     for (GSList *elem = list; elem; elem = g_slist_next(elem)) {
-        LrHandleMirrors *handle_mirrors = elem->data;
-        if (handle_mirrors->handle == handle) {
+        LrHandleDownloads *handle_downloads = elem->data;
+        if (handle_downloads->handle == handle) {
             // List of LrMirrors for this handle is already created
-            target->lrmirrors = handle_mirrors->lrmirrors;
+            target->lrmirrors = handle_downloads->lrmirrors;
+            target->handle_downloads = handle_downloads;
             return list;
         }
     }
@@ -487,12 +520,27 @@ lr_prepare_lrmirrors(GSList *list, LrTarget *target)
         }
     }
 
-    LrHandleMirrors *handle_mirrors = lr_malloc0(sizeof(*handle_mirrors));
-    handle_mirrors->handle = handle;
-    handle_mirrors->lrmirrors = lrmirrors;
+    LrHandleDownloads *handle_downloads = lr_malloc0(sizeof(*handle_downloads));
+    // A NULL handle is allowed when a complete URL is passed via
+    // the relative_url param; such targets get the default option values.
+    *handle_downloads = (LrHandleDownloads){
+        .handle                   = handle,
+        .lrmirrors                = lrmirrors,
+        .max_parallel_connections = handle ? handle->maxparalleldownloads
+                                           : LRO_MAXPARALLELDOWNLOADS_DEFAULT,
+        .max_connection_per_host  = handle ? handle->maxdownloadspermirror
+                                           : LRO_MAXDOWNLOADSPERMIRROR_DEFAULT,
+        .max_mirrors_to_try       = handle ? handle->maxmirrortries
+                                           : LRO_MAXMIRRORTRIES_DEFAULT,
+        .allowed_mirror_failures  = handle ? handle->allowed_mirror_failures
+                                           : LRO_ALLOWEDMIRRORFAILURES_DEFAULT,
+        .adaptivemirrorsorting    = handle ? handle->adaptivemirrorsorting
+                                           : LRO_ADAPTIVEMIRRORSORTING_DEFAULT,
+    };
 
     target->lrmirrors = lrmirrors;
-    list = g_slist_append(list, handle_mirrors);
+    target->handle_downloads = handle_downloads;
+    list = g_slist_append(list, handle_downloads);
 
     return list;
 }
@@ -806,6 +854,8 @@ select_suitable_mirror(LrDownload *dd,
     assert(selected_mirror);
     assert(!err || *err == NULL);
 
+    const long allowed_mirror_failures = target->handle_downloads->allowed_mirror_failures;
+
     *selected_mirror = NULL;
     // mirrors_iterated is used to allow to use mirrors multiple times for a target
     unsigned mirrors_iterated = 0;
@@ -814,7 +864,7 @@ select_suitable_mirror(LrDownload *dd,
     //  Iterate over mirrors for the target. If no suitable mirror is found on
     //  the first iteration, relax the conditions (by allowing previously
     //  failing mirrors to be used again) and do additional iterations up to
-    //  number of allowed failures equal to dd->allowed_mirror_failures.
+    //  number of allowed failures of the target's handle.
     do {
         // Iterate over mirror for the target
         for (GSList *elem = target->lrmirrors; elem; elem = g_slist_next(elem)) {
@@ -830,8 +880,8 @@ select_suitable_mirror(LrDownload *dd,
                     continue;
                 }
                 if (c_mirror->successful_transfers == 0 &&
-                    dd->allowed_mirror_failures > 0 &&
-                    c_mirror->failed_transfers >= dd->allowed_mirror_failures)
+                    allowed_mirror_failures > 0 &&
+                    c_mirror->failed_transfers >= allowed_mirror_failures)
                 {
                     // Skip bad mirrors
                     g_debug("%s: Skipping bad mirror (%d failures and no success): %s",
@@ -875,11 +925,13 @@ select_suitable_mirror(LrDownload *dd,
             // Number of transfers which are downloading from the mirror
             // should always be lower or equal than maximum allowed number
             // of connection to a single host.
-            assert(dd->max_connection_per_host == -1 ||
-                c_mirror->running_transfers <= dd->max_connection_per_host);
+            assert(target->handle_downloads->max_connection_per_host == -1 ||
+                c_mirror->running_transfers
+                    <= target->handle_downloads->max_connection_per_host);
 
             // Init max of allowed parallel connections from config
-            init_once_allowed_parallel_connections(c_mirror, dd->max_connection_per_host);
+            init_once_allowed_parallel_connections(
+                c_mirror, target->handle_downloads->max_connection_per_host);
 
             // Check number of connections to the mirror
             if (is_parallel_connections_limited_and_reached(c_mirror))
@@ -891,8 +943,8 @@ select_suitable_mirror(LrDownload *dd,
             *selected_mirror = c_mirror;
             return TRUE;
         }
-    } while (reiterate && g_slist_length(target->tried_mirrors) < dd->allowed_mirror_failures &&
-    ++mirrors_iterated < dd->allowed_mirror_failures);
+    } while (reiterate && g_slist_length(target->tried_mirrors) < allowed_mirror_failures &&
+    ++mirrors_iterated < allowed_mirror_failures);
 
     if (!at_least_one_suitable_mirror_found) {
         // No suitable mirror even exists => Set transfer as failed
@@ -986,6 +1038,11 @@ select_next_target(LrDownload *dd,
             return FALSE;
         }
 
+        // Skip the target if its handle already runs as many transfers
+        // as the handle allows.
+        if (handle_parallel_downloads_reached(target->handle_downloads))
+            continue;
+
         // Skip the target if it has to go through a mirror and none of its
         // mirrors can take another connection. Only targets that use mirrors
         // qualify - a complete URL in the path or a base URL bypasses them.
@@ -995,7 +1052,7 @@ select_next_target(LrDownload *dd,
             if (target->lrmirrors != checked_lrmirrors) {
                 checked_lrmirrors = target->lrmirrors;
                 checked_lrmirrors_are_full =
-                    all_mirrors_at_connection_limit(dd, target->lrmirrors);
+                    all_mirrors_at_connection_limit(target->handle_downloads);
             }
             if (checked_lrmirrors_are_full)
                 continue;
@@ -1867,6 +1924,8 @@ prepare_next_transfer(LrDownload *dd, gboolean *candidatefound, GError **err)
         increase_running_transfers(target->mirror);
     }
 
+    target->handle_downloads->running_transfers++;
+
     // Set the state of header callback for this transfer
     target->headercb_state = LR_HCS_DEFAULT;
     g_free(target->transfer->headercb_interrupt_reason);
@@ -1959,10 +2018,9 @@ prepare_next_transfers(LrDownload *dd, GError **err)
     assert(!err || *err == NULL);
 
     while (free_slots > 0) {
-        // If every target goes through mirrors and no mirrorlist can
-        // take another connection, no waiting target can be started.
-        if (dd->all_targets_use_mirrors
-            && all_handle_mirrorlists_at_connection_limit(dd))
+        // If no handle can start another transfer, no waiting target
+        // can be started.
+        if (all_handles_at_connection_limit(dd))
             break;
 
         gboolean candidatefound;
@@ -2562,13 +2620,14 @@ transfer_error:
 
         dd->running_transfers = g_slist_remove(dd->running_transfers,
                                                (gconstpointer) target);
+        target->handle_downloads->running_transfers--;
         target->tried_mirrors = g_slist_append(target->tried_mirrors,
                                                target->mirror);
 
         if (target->mirror) {
             gboolean success = transfer_err == NULL;
             mirror_update_statistics(target->mirror, success);
-            if (dd->adaptivemirrorsorting)
+            if (target->handle_downloads->adaptivemirrorsorting)
                 sort_mirrors(target->lrmirrors, target->mirror, success, serious_error);
         }
 
@@ -2627,7 +2686,7 @@ transfer_error:
                 // complete_url_in_path and target->baseurl doesn't have an alternatives like using
                 // mirrors, therefore they are handled differently
                 const char * complete_url_or_baseurl = complete_url_in_path ? target->target->path : target->target->baseurl;
-                if (can_retry_download(dd, num_of_tried_mirrors, complete_url_or_baseurl))
+                if (can_retry_download(target->handle_downloads, num_of_tried_mirrors, complete_url_or_baseurl))
                 {
                   // Try another mirror or retry
                   if (complete_url_or_baseurl) {
@@ -2895,29 +2954,9 @@ lr_download_internal(GSList *targets,
         return TRUE;
     }
 
-    // XXX: Downloader configuration (max parallel connections etc.)
-    // is taken from the handle of the first target.
-    LrHandle *lr_handle = ((LrDownloadTarget *) targets->data)->handle;
-
     // Prepare download data
     dd.failfast = failfast;
     dd.persist_checksum_cache = persist_checksum_cache;
-
-    if (lr_handle) {
-        dd.max_parallel_connections = lr_handle->maxparalleldownloads;
-        dd.max_connection_per_host = lr_handle->maxdownloadspermirror;
-        dd.max_mirrors_to_try = lr_handle->maxmirrortries;
-        dd.allowed_mirror_failures = lr_handle->allowed_mirror_failures;
-        dd.adaptivemirrorsorting = lr_handle->adaptivemirrorsorting;
-    } else {
-        // No handle, this is allowed when a complete URL is passed
-        // via relative_url param.
-        dd.max_parallel_connections = LRO_MAXPARALLELDOWNLOADS_DEFAULT;
-        dd.max_connection_per_host = LRO_MAXDOWNLOADSPERMIRROR_DEFAULT;
-        dd.max_mirrors_to_try = LRO_MAXMIRRORTRIES_DEFAULT;
-        dd.allowed_mirror_failures = LRO_ALLOWEDMIRRORFAILURES_DEFAULT;
-        dd.adaptivemirrorsorting = LRO_ADAPTIVEMIRRORSORTING_DEFAULT;
-    }
 
     dd.multi_handle = curl_multi_init();
     if (!dd.multi_handle) {
@@ -2927,8 +2966,8 @@ lr_download_internal(GSList *targets,
         return FALSE;
     }
 
-    // Prepare list of LrTargets and LrHandleMirrors
-    dd.handle_mirrors = NULL;
+    // Prepare list of LrTargets and LrHandleDownloads
+    dd.handle_downloads = NULL;
     dd.targets = NULL;
     dd.all_targets_use_mirrors = TRUE;
     for (GSList *elem = targets; elem; elem = g_slist_next(elem)) {
@@ -2955,15 +2994,26 @@ lr_download_internal(GSList *targets,
         target->target->err     = "Not finished";
         target->handle          = dtarget->handle;
         dd.targets = g_slist_prepend(dd.targets, target);
-        // Add list of handle internal mirrors to dd.handle_mirrors
-        // if doesn't exists yet and set the list reference
-        // to the target.
-        dd.handle_mirrors = lr_prepare_lrmirrors(dd.handle_mirrors, target);
+        // Add the per-handle download state (with the list of handle
+        // internal mirrors) to dd.handle_downloads if it doesn't exist
+        // yet and set the references to the target.
+        dd.handle_downloads = lr_prepare_lrmirrors(dd.handle_downloads, target);
         if (strstr(dtarget->path, "://") || dtarget->baseurl
             || !target->lrmirrors)
             dd.all_targets_use_mirrors = FALSE;
     }
     dd.targets = g_slist_reverse(dd.targets);
+
+    // Each handle limits the transfers of its own targets, and the batch as
+    // a whole never runs more than the highest of those limits. When every
+    // handle has the same limit, the batch thus runs exactly that many
+    // transfers.
+    dd.max_parallel_connections = 0;
+    for (GSList *elem = dd.handle_downloads; elem; elem = g_slist_next(elem)) {
+        LrHandleDownloads *handle_downloads = elem->data;
+        if (handle_downloads->max_parallel_connections > dd.max_parallel_connections)
+            dd.max_parallel_connections = handle_downloads->max_parallel_connections;
+    }
 
     dd.running_transfers = NULL;
 
@@ -3015,17 +3065,17 @@ lr_download_cleanup:
 
     curl_multi_cleanup(dd.multi_handle);
 
-    // Clean up dd.handle_mirrors
-    for (GSList *elem = dd.handle_mirrors; elem; elem = g_slist_next(elem)) {
-        LrHandleMirrors *handle_mirrors = elem->data;
-        for (GSList *el = handle_mirrors->lrmirrors; el; el = g_slist_next(el)) {
+    // Clean up dd.handle_downloads
+    for (GSList *elem = dd.handle_downloads; elem; elem = g_slist_next(elem)) {
+        LrHandleDownloads *handle_downloads = elem->data;
+        for (GSList *el = handle_downloads->lrmirrors; el; el = g_slist_next(el)) {
             LrMirror *mirror = el->data;
             lr_free(mirror);
         }
-        g_slist_free(handle_mirrors->lrmirrors);
-        lr_free(handle_mirrors);
+        g_slist_free(handle_downloads->lrmirrors);
+        lr_free(handle_downloads);
     }
-    g_slist_free(dd.handle_mirrors);
+    g_slist_free(dd.handle_downloads);
 
     // Clean up targets
     for (GSList *elem = dd.targets; elem; elem = g_slist_next(elem)) {

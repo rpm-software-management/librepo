@@ -221,10 +221,15 @@ typedef enum {
         0 means try all available mirrors. */
 
     LRO_MAXPARALLELDOWNLOADS,  /*!< (long)
-        Maximum number of parallel downloads. */
+        Maximum number of parallel downloads. When targets of more handles
+        are downloaded together, each handle limits the downloads of its
+        own targets and no more than the highest of the limits run
+        at once. */
 
     LRO_MAXDOWNLOADSPERMIRROR,  /*!< (long)
-        Maximum number of parallel downloads per mirror. */
+        Maximum number of parallel downloads per mirror. When targets
+        of more handles are downloaded together, each handle limits
+        the connections to its own mirrors. */
 
     LRO_VARSUB,  /*!< (LrUrlVars *)
         Variables and its substitutions for repo URL.
