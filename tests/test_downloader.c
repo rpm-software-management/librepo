@@ -23,6 +23,70 @@
 #include "testsys.h"
 #include "test_url_substitution.h"
 
+/* Serve /index.html and answer everything else with 404, until killed */
+static void
+http_server_index(int sock, const char *response)
+{
+    static const char not_found[] = "HTTP/1.1 404 Not Found\r\n"
+                                    "content-length:0\r\n"
+                                    "Connection: close\r\n"
+                                    "\r\n";
+    (void) response;
+    for (;;) {
+        char buf[4096] = {0};
+        int conn = accept(sock, NULL, NULL);
+        if (conn < 0)
+            continue;
+        ssize_t r = read(conn, buf, sizeof(buf) - 1);
+        const char *resp = (r > 0 && strstr(buf, " /index.html "))
+                           ? "HTTP/1.1 200 OK\r\n"
+                             "content-length:11\r\n"
+                             "Connection: close\r\n"
+                             "\r\n"
+                             "hello world"
+                           : not_found;
+        r = write(conn, resp, strlen(resp));
+        (void) r;
+        close(conn);
+    }
+}
+
+/* Start a local HTTP server on a free loopback port in a child process.
+ * Returns the server pid and the base URL (to be freed by the caller). */
+static pid_t
+start_local_http_server(void (*serve)(int, const char *),
+                        const char *response, gchar **base_url)
+{
+    struct sockaddr_in addr = {0};
+    socklen_t addr_len = sizeof(addr);
+
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    ck_assert_int_ge(sock, 0);
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ck_assert_int_eq(bind(sock, (struct sockaddr *) &addr, sizeof(addr)), 0);
+    ck_assert_int_eq(listen(sock, 8), 0);
+    ck_assert_int_eq(getsockname(sock, (struct sockaddr *) &addr, &addr_len), 0);
+
+    pid_t server = fork();
+    ck_assert_int_ge(server, 0);
+    if (server == 0)
+        serve(sock, response);
+    close(sock);
+
+    *base_url = g_strdup_printf("http://127.0.0.1:%d", ntohs(addr.sin_port));
+    return server;
+}
+
+static void
+stop_local_http_server(pid_t server)
+{
+    // SIGKILL: the server inherited check's SIGTERM handler, which would
+    // forward the signal to the whole process group
+    kill(server, SIGKILL);
+    waitpid(server, NULL, 0);
+}
+
 START_TEST(test_downloader_no_list)
 {
     GError *err = NULL;
@@ -40,13 +104,16 @@ START_TEST(test_downloader_single_file)
     char *tmpfn1;
     LrDownloadTarget *t1;
     GError *tmp_err = NULL;
+    gchar *base_url = NULL;
+    pid_t server = start_local_http_server(http_server_index, NULL, &base_url);
 
     // Prepare handle
 
     handle = lr_handle_init();
     ck_assert_ptr_nonnull(handle);
+    ck_assert(lr_handle_setopt(handle, NULL, LRO_PROXY, ""));
 
-    char *urls[] = {"http://www.google.com", NULL};
+    char *urls[] = {base_url, NULL};
     ck_assert(lr_handle_setopt(handle, NULL, LRO_URLS, urls));
     lr_handle_prepare_internal_mirrorlist(handle, FALSE, &tmp_err);
     ck_assert_ptr_null(tmp_err);
@@ -86,6 +153,8 @@ START_TEST(test_downloader_single_file)
 
     g_slist_free_full(list, (GDestroyNotify) lr_downloadtarget_free);
     close(fd1);
+    stop_local_http_server(server);
+    g_free(base_url);
 }
 END_TEST
 
@@ -96,6 +165,9 @@ START_TEST(test_downloader_single_file_2)
     int fd1;
     char *tmpfn1;
     LrDownloadTarget *t1;
+    gchar *base_url = NULL;
+    pid_t server = start_local_http_server(http_server_index, NULL, &base_url);
+    gchar *url = g_strdup_printf("%s/index.html", base_url);
 
     // Prepare list of download targets
 
@@ -105,7 +177,7 @@ START_TEST(test_downloader_single_file_2)
     g_free(tmpfn1);
     ck_assert_int_ge(fd1, 0);
 
-    t1 = lr_downloadtarget_new(NULL, "http://seznam.cz/index.html", NULL,
+    t1 = lr_downloadtarget_new(NULL, url, NULL,
                                fd1, NULL, NULL, 0, 0, NULL, NULL, NULL,
                                NULL, NULL, 0, 0, NULL, FALSE, FALSE);
     ck_assert_ptr_nonnull(t1);
@@ -129,6 +201,9 @@ START_TEST(test_downloader_single_file_2)
 
     g_slist_free_full(list, (GDestroyNotify) lr_downloadtarget_free);
     close(fd1);
+    stop_local_http_server(server);
+    g_free(url);
+    g_free(base_url);
 }
 END_TEST
 
@@ -141,13 +216,16 @@ START_TEST(test_downloader_two_files)
     char *tmpfn1, *tmpfn2;
     LrDownloadTarget *t1, *t2;
     GError *tmp_err = NULL;
+    gchar *base_url = NULL;
+    pid_t server = start_local_http_server(http_server_index, NULL, &base_url);
 
     // Prepare handle
 
     handle = lr_handle_init();
     ck_assert_ptr_nonnull(handle);
+    ck_assert(lr_handle_setopt(handle, NULL, LRO_PROXY, ""));
 
-    char *urls[] = {"http://www.google.com", NULL};
+    char *urls[] = {base_url, NULL};
     ck_assert(lr_handle_setopt(handle, NULL, LRO_URLS, urls));
     lr_handle_prepare_internal_mirrorlist(handle, FALSE, &tmp_err);
     ck_assert_ptr_null(tmp_err);
@@ -168,7 +246,7 @@ START_TEST(test_downloader_two_files)
                                NULL, 0, 0, NULL, NULL, NULL,
                                NULL, NULL, 0, 0, NULL, FALSE, FALSE);
     ck_assert_ptr_nonnull(t1);
-    t2 = lr_downloadtarget_new(handle, "index.html", "http://seznam.cz", fd2,
+    t2 = lr_downloadtarget_new(handle, "index.html", base_url, fd2,
                                NULL, NULL, 0, 0, NULL, NULL, NULL,
                                NULL, NULL, 0, 0, NULL, FALSE, FALSE);
     ck_assert_ptr_nonnull(t2);
@@ -196,6 +274,8 @@ START_TEST(test_downloader_two_files)
     g_slist_free_full(list, (GDestroyNotify) lr_downloadtarget_free);
     close(fd1);
     close(fd2);
+    stop_local_http_server(server);
+    g_free(base_url);
 }
 END_TEST
 
@@ -208,13 +288,16 @@ START_TEST(test_downloader_three_files_with_error)
     char *tmpfn1, *tmpfn2, *tmpfn3;
     LrDownloadTarget *t1, *t2, *t3;
     GError *tmp_err = NULL;
+    gchar *base_url = NULL;
+    pid_t server = start_local_http_server(http_server_index, NULL, &base_url);
 
     // Prepare handle
 
     handle = lr_handle_init();
     ck_assert_ptr_nonnull(handle);
+    ck_assert(lr_handle_setopt(handle, NULL, LRO_PROXY, ""));
 
-    char *urls[] = {"http://www.google.com", NULL};
+    char *urls[] = {base_url, NULL};
     ck_assert(lr_handle_setopt(handle, NULL, LRO_URLS, urls));
     lr_handle_prepare_internal_mirrorlist(handle, FALSE, &tmp_err);
     ck_assert_ptr_null(tmp_err);
@@ -240,13 +323,13 @@ START_TEST(test_downloader_three_files_with_error)
                                FALSE, FALSE);
     ck_assert_ptr_nonnull(t1);
 
-    t2 = lr_downloadtarget_new(handle, "index.html", "http://seznam.cz", fd2,
+    t2 = lr_downloadtarget_new(handle, "index.html", base_url, fd2,
                                NULL, NULL, 0, 0, NULL, NULL, NULL, NULL,
                                NULL, 0, 0, NULL, FALSE, FALSE);
     ck_assert_ptr_nonnull(t2);
 
     t3 = lr_downloadtarget_new(handle, "i_hope_this_page_doesnt_exists.html",
-                               "http://google.com", fd3, NULL, NULL,
+                               base_url, fd3, NULL, NULL,
                                0, 0, NULL, NULL, NULL, NULL, NULL, 0, 0, NULL,
                                FALSE, FALSE);
     ck_assert_ptr_nonnull(t3);
@@ -284,6 +367,8 @@ START_TEST(test_downloader_three_files_with_error)
     close(fd1);
     close(fd2);
     close(fd3);
+    stop_local_http_server(server);
+    g_free(base_url);
 }
 END_TEST
 
@@ -405,29 +490,15 @@ START_TEST(test_downloader_content_length_header)
                            "\r\n"
                            "hello world";
     const gint64 expected_sizes[] = {1000, 11};  // A wrong and the right size
-    struct sockaddr_in addr = {0};
-    socklen_t addr_len = sizeof(addr);
-
-    // Listen on a free port of the loopback interface
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    ck_assert_int_eq(bind(sock, (struct sockaddr *) &addr, sizeof(addr)), 0);
-    ck_assert_int_eq(listen(sock, 8), 0);
-    ck_assert_int_eq(getsockname(sock, (struct sockaddr *) &addr, &addr_len), 0);
-
-    pid_t server = fork();
-    ck_assert_int_ge(server, 0);
-    if (server == 0)
-        http_server(sock, response);
-    close(sock);
+    gchar *base_url = NULL;
+    pid_t server = start_local_http_server(http_server, response, &base_url);
 
     // No proxy for the local transfer
     LrHandle *handle = lr_handle_init();
     ck_assert_ptr_nonnull(handle);
     ck_assert(lr_handle_setopt(handle, NULL, LRO_PROXY, ""));
 
-    gchar *url = g_strdup_printf("http://127.0.0.1:%d/file", ntohs(addr.sin_port));
+    gchar *url = g_strdup_printf("%s/file", base_url);
     char *fn = lr_pathconcat(test_globals.tmpdir, "content_length_header", NULL);
     for (int i = 0; i < 2; i++) {
         GError *err = NULL;
@@ -447,13 +518,11 @@ START_TEST(test_downloader_content_length_header)
         g_slist_free_full(list, (GDestroyNotify) lr_downloadtarget_free);
     }
 
-    // SIGKILL: the server inherited check's SIGTERM handler, which would
-    // forward the signal to the whole process group
-    kill(server, SIGKILL);
-    waitpid(server, NULL, 0);
+    stop_local_http_server(server);
     lr_handle_free(handle);
     lr_free(fn);
     g_free(url);
+    g_free(base_url);
 }
 END_TEST
 
@@ -468,16 +537,6 @@ downloader_suite(void)
     tcase_add_test(tc, test_downloader_two_files);
     tcase_add_test(tc, test_downloader_three_files_with_error);
     tcase_add_test(tc, test_downloader_checksum);
-    suite_add_tcase(s, tc);
-    return s;
-}
-
-/* Tests that don't need an internet connection */
-Suite *
-downloader_local_suite(void)
-{
-    Suite *s = suite_create("downloader_local");
-    TCase *tc = tcase_create("Main");
     tcase_add_test(tc, test_downloader_content_length_header);
     suite_add_tcase(s, tc);
     return s;

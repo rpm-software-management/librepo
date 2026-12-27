@@ -47,11 +47,10 @@ free_test_globals(struct TestGlobals_s *tg)
 void
 print_help(const char *prog)
 {
-    fprintf(stderr, "usage: %s [-v] [-d] <repos_directory>\n", prog);
+    fprintf(stderr, "usage: %s [-v] <repos_directory>\n", prog);
     fprintf(stderr, \
             "\n"\
             "-v    Verbose output.\n"\
-            "-d    Do downloading tests (Needs internet connection).\n"\
             "\n");
 }
 
@@ -60,18 +59,14 @@ main(int argc, char **argv)
 {
     int c;
     int verbose = 0;
-    int downloading = 0;
     int number_failed;
     struct stat s;
     const char *repos_dir;
 
-    while ((c = getopt (argc, argv, "vd")) != -1)
+    while ((c = getopt (argc, argv, "v")) != -1)
         switch (c) {
         case 'v':
             verbose = 1;
-            break;
-        case 'd':
-            downloading = 1;
             break;
         default:
             print_help(argv[0]);
@@ -105,10 +100,7 @@ main(int argc, char **argv)
     printf("Tests using directory: %s\n", test_globals.tmpdir);
 
     SRunner *sr = srunner_create(checksum_suite());
-    if (downloading) {
-        srunner_add_suite(sr, downloader_suite());
-    }
-    srunner_add_suite(sr, downloader_local_suite());
+    srunner_add_suite(sr, downloader_suite());
     srunner_add_suite(sr, gpg_suite());
     srunner_add_suite(sr, handle_suite());
     srunner_add_suite(sr, lrmirrorlist_suite());
